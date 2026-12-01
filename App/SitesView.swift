@@ -39,6 +39,8 @@ struct SitesView: View {
     #endif
     @State private var arranging = false
     @State private var choosingHidden = false
+    /// `SearchSourcesEditor`, beside the hidden sources (#1552).
+    @State private var choosingSearched = false
     @State private var addingSubscription = false
     @Environment(\.openRoute) private var openRoute
     /// A subscription's page opened from a source's menu, outside a stack that takes `openRoute`.
@@ -69,6 +71,11 @@ struct SitesView: View {
                             VStack(alignment: .leading, spacing: Layout.cardSpacing) {
                                 SourceOrderCard(sites: sites) { arranging = true }
                                 HideSourcesCard(hidden: hiddenCount) { choosingHidden = true }
+                                Button { choosingSearched = true } label: {
+                                    TVSettingsRowLabel(title: L10n.text("Sources to Search"), value: store.searchSources.isLimited ? L10n.text("Limited") : nil, chevron: true)
+                                }
+                                .glassRow()
+                                .accessibilityIdentifier("sources.searched.open")
                                 // Adding a subscription lived only in Settings; offer it here too (#2694).
                                 Button { openAddSubscription() } label: { TVSettingsRowLabel(title: L10n.text("Add Subscription"), chevron: true) }
                                     .glassRow()
@@ -164,6 +171,7 @@ struct SitesView: View {
                 .sheet(isPresented: $arranging) { SourceOrderEditor(sites: sites, automatic: store.automaticSites(config)) }
                 .navigationDestination(item: $openedSubscription) { $0.build() }
                 .sheet(isPresented: $choosingHidden) { HiddenSourcesEditor() }
+                .sheet(isPresented: $choosingSearched) { SearchSourcesEditor() }
                 #if os(iOS)
                 .sheet(isPresented: $addingSubscription) { AddSubscriptionSheet() }
                 #endif
@@ -201,6 +209,8 @@ struct SitesView: View {
                         #endif
                         Button { choosingHidden = true } label: { Label(L10n.text("Hidden Sources"), systemImage: "eye.slash") }
                             .accessibilityIdentifier("sources.edit.hidden")
+                        Button { choosingSearched = true } label: { Label(L10n.text("Sources to Search"), systemImage: "checklist") }
+                            .accessibilityIdentifier("sources.edit.searched")
                         Button { arranging = true } label: { Label(L10n.text("Custom Search Order"), systemImage: "arrow.up.arrow.down") }
                             .accessibilityIdentifier("sources.edit.order")
                     } label: { Text(L10n.text("Edit")) }
@@ -3215,10 +3225,14 @@ struct VideoDetailView: View {
         .accessibilityIdentifier("detail.favorite")
     }
 
-    /// Searches every source for this title and goes back; the Search tab shows the results (#2434).
+    /// Searches every source for this title; Search shows the results (#2434). Selecting Search is the
+    /// navigation: it switches tab, or pushes the page when Search lives under More. Dismissing as well
+    /// popped that page and left a blank Search behind (#3382). Only a detail already on Search's own
+    /// stack needs a dismiss to reveal the results underneath.
     private func searchOtherSources() {
+        let wasOnSearch = store.section == .search
         store.searchVideos(currentVideo().name)
-        dismiss()
+        if wasOnSearch { dismiss() }
     }
 
     /// Searches this title across the other sources (#2434): the detail page had no way to switch sources — the
@@ -4269,7 +4283,12 @@ extension VideoDetailView {
         // Its buttons are Liquid Glass, as on the watch page.
         .environment(\.glassControls, true)
         .task { if detail == nil { await loadDetail() } }
-        .task(id: detail?.id) { await embeddedTMDB(embed) }
+        // The season is part of the id (#3312): sources list a show's seasons under the same video id, so
+        // switching seasons changes embed.season but not detail?.id — without it the stills task never re-ran
+        // and kept the previous season's stills while the episode names (from the reloaded source detail)
+        // updated. `known` already keys by season and its tag guard makes redundant calls cheap, so this is
+        // safe even when a source gives each season its own video id.
+        .task(id: "\(detail?.id ?? "")-\(embed.season)") { await embeddedTMDB(embed) }
         .onDisappear { requestTask?.cancel() }
         #if os(tvOS)
         .fullScreenCover(item: $bundleSignIn) { pending in

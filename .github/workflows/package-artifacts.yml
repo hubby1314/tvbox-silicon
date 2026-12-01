@@ -1,0 +1,245 @@
+name: Package iOS IPA
+
+# Artifact-only packaging for this fork: one unsigned arm64 IPA. No Release, no TestFlight upload, no
+# notarization, no signing credentials.
+#
+# The app source needs an iOS 27 SDK: App/ExternalDisplay.swift uses UISceneAccessory scene accessories and
+# App/VideoEnhancement.swift reads the VideoToolbox frame-interpolation limits, and neither symbol is declared
+# before that SDK. GitHub's `xcode-27` image is where the 27 SDK lives (macOS 27, Xcode 27.0/27.1/27.2);
+# `macos-15` stops at Xcode 26.3 and `macos-26` at 26.6.
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Xcode version
+        required: true
+        default: '27.1'
+        type: string
+      # These two bake the feature switches into Info.plist and the entitlements file, exactly as
+      # Scripts/testflight-upload.sh does. Turning them on is necessary but not sufficient for a build you sign
+      # yourself: the App ID and provisioning profile you sign with must carry the matching capabilities, because
+      # App/AccountStore.swift re-reads embedded.mobileprovision for com.apple.developer.applesignin.
+      apple_sign_in:
+        description: Sign in with Apple (Info.plist YingxiaAppleSignIn)
+        type: choice
+        required: true
+        default: 'yes'
+        options: ['yes', 'no']
+      icloud:
+        description: iCloud entitlements (library sync across devices)
+        type: choice
+        required: true
+        default: 'yes'
+        options: ['yes', 'no']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XCODE_VERSION: ${{ inputs.xcode || '27.1' }}
+  JOBS: 4
+  TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+  DANDANPLAY_CONFIG: ${{ secrets.DANDANPLAY_CONFIG }}
+
+jobs:
+  package-ios:
+    name: Package iOS IPA
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ env.XCODE_VERSION }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '19'
+          cache: maven
+      # autoconf configures the embedded OpenJDK, XcodeGen regenerates TVBox.xcodeproj from project.yml, and uv
+      # with python@3.14 build the on-device Python host.
+      - name: Install build tools
+        run: brew install xcodegen maven meson ninja pkg-config cmake uv python@3.14 autoconf
+      - name: Select Python host
+        run: echo "HOST_PYTHON=$(brew --prefix python@3.14)/bin/python3.14" >> "$GITHUB_ENV"
+      - name: Check localizations
+        run: python3 Scripts/check-localizations.py
+      # The fetch and build scripts default to ~/Library/Caches, which is the same path the app's embed phases
+      # derive inside xcodebuild. Overriding it (TVBOX_CACHE, TVBOX_FFMPEG_CACHE) would only make the archive
+      # look somewhere else and download again from GitHub's release CDN, which answers the odd 618.
+      - name: Restore FFmpeg and LibASS
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg
+            ~/Library/Caches/tvbox-libass
+          key: native-frameworks-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
+      - name: Build FFmpeg and LibASS
+        run: |
+          Scripts/build-apple-ffmpeg.sh
+          Scripts/build-apple-libass.sh
+      - name: Restore Java host
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/JavaHost
+            build/tools
+            Runtime/JavaHost/target
+          key: java-host-${{ runner.arch }}-${{ hashFiles('Scripts/build-java-host.sh', 'Runtime/JavaHost/**') }}
+      - name: Build Java host
+        run: Scripts/build-java-host.sh
+      - name: Restore nodejs-mobile framework
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/tvbox-nodejs-mobile
+          key: node-mobile-${{ runner.arch }}-${{ hashFiles('Scripts/fetch-node-mobile.sh') }}
+      - name: Restore OpenJDK downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/apple-runtime/boot-jdk
+            build/apple-runtime/boot-jdk.tar.gz
+            build/apple-runtime/mobile-support.zip
+            build/apple-runtime/support
+          key: apple-jvm-downloads-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh') }}
+      - name: Restore Apple Python inputs and wheels
+        uses: actions/cache@v4
+        with:
+          path: build/apple-python
+          key: apple-python-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-python.sh', 'Scripts/build-apple-python-wheels.sh', 'Runtime/PythonHost/requirements.txt') }}
+      # These scripts skip work they find finished, so a cache hit turns a ~40 minute OpenJDK and native-binding
+      # cross-build into a download.
+      - name: Restore Apple runtime build outputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/images
+            build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/jdk
+            build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/spec.gmk
+            build/apple-runtime/openjdk-mobile/build/macosx-host/images/jdk
+            build/apple-runtime/libffi-ios-3.4.8
+            build/apple-runtime/unicorn-tci-ios
+            build/apple-runtime/capstone-ios
+            build/apple-runtime/keystone-ios
+            build/apple-runtime/native-ios
+            build/apple-runtime/jna
+            build/apple-runtime/capstone
+            build/apple-runtime/keystone
+            build/apple-runtime/unidbg
+            build/apple-runtime/jna-headers
+            build/apple-runtime/jna-classes
+          key: apple-runtime-ios-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh', 'Scripts/build-apple-libffi.sh', 'Scripts/build-apple-interpreter.sh', 'Scripts/build-apple-native-bindings.sh', 'Runtime/AppleRuntime/patches/openjdk-apple-zero.patch', 'Runtime/AppleRuntime/patches/unidbg-unicorn-jni.patch') }}
+      - name: Build embedded runtimes
+        run: |
+          Scripts/package-apple-runtime.sh ios
+          Scripts/build-apple-python.sh ios
+          Scripts/fetch-node-mobile.sh
+          # XcodeGen wants these macOS resource folders even when generating an iOS-only target.
+          mkdir -p build/ScriptHost build/PythonHost
+          xcodegen generate
+      - name: Restore Swift packages
+        uses: actions/cache@v4
+        with:
+          path: build/DerivedData-iOS/SourcePackages
+          key: spm-ios-${{ env.XCODE_VERSION }}-${{ hashFiles('project.yml') }}
+          restore-keys: spm-ios-
+      # One failed binary-artifact download ends the archive before a single source file is compiled, and
+      # -scmProvider system gets the git remotes through the runner network more reliably than libgit2.
+      - name: Resolve Swift packages
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if xcodebuild -project TVBox.xcodeproj -scheme TVBox-iOS \
+                -destination generic/platform=iOS \
+                -derivedDataPath build/DerivedData-iOS \
+                -resolvePackageDependencies -scmProvider system
+            then exit 0; fi
+            echo "package resolution failed (attempt $attempt)"
+            sleep "$((attempt * 20))"
+          done
+          exit 1
+      # Same mapping as Scripts/testflight-upload.sh:35-42: the two switches pick one of the three entitlements
+      # files, so an on/off combination here matches what the author signs the release with.
+      - name: Resolve feature switches
+        env:
+          WANT_APPLE_SIGN_IN: ${{ inputs.apple_sign_in }}
+          WANT_ICLOUD: ${{ inputs.icloud }}
+          TRAKT: ${{ secrets.TRAKT_CLIENT_ID }}
+          DANDANPLAY: ${{ secrets.DANDANPLAY_CONFIG }}
+        run: |
+          case "$WANT_ICLOUD/$WANT_APPLE_SIGN_IN" in
+            yes/yes) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/iCloud-AppleSignIn.entitlements ;;
+            yes/no) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/iCloud.entitlements ;;
+            no/yes) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/AppleSignIn.entitlements ;;
+            *) ICLOUD_SETTING= ;;
+          esac
+          SIGN_IN_SETTING=APPLE_SIGN_IN=$([ "$WANT_APPLE_SIGN_IN" = yes ] && echo YES || echo NO)
+          # Config/Info-TVBox-iOS.plist also carries a literal CFBundleShortVersionString 1.0 / CFBundleVersion 1,
+          # and project.yml sets the real pair as build settings. Pass the project.yml pair explicitly so the
+          # artifact and its filename name the release it was cut from whichever layer xcodebuild honors.
+          VERSION_SETTING=MARKETING_VERSION=$(awk '$1=="MARKETING_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
+          BUILD_SETTING=CURRENT_PROJECT_VERSION=$(awk '$1=="CURRENT_PROJECT_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
+          printf '%s\n%s\n%s\n%s\n' "ICLOUD_SETTING=$ICLOUD_SETTING" "$SIGN_IN_SETTING" "$VERSION_SETTING" "$BUILD_SETTING" >> "$GITHUB_ENV"
+          echo "== Version: ${VERSION_SETTING#*=} (${BUILD_SETTING#*=}) - taken from project.yml"
+          echo "== Sign in with Apple: ${SIGN_IN_SETTING#*=} (App/AccountView.swift only draws the button when Info.plist says YES)"
+          echo "== iCloud: ${ICLOUD_SETTING:-off (no entitlements file, so library sync stays on this device)}"
+          echo "== Trakt: $([ -n "$TRAKT" ] && echo on || echo 'off - the Settings row shows greyed out (no TRAKT_CLIENT_ID secret)')"
+          echo "== Dandanplay danmaku: $([ -n "$DANDANPLAY" ] && echo on || echo 'off - no DANDANPLAY_CONFIG secret, so Scripts/embed-dandanplay-config.py skips the credentials')"
+      - name: Archive unsigned app
+        run: |
+          mkdir -p build/package/iOS
+          ARCHIVE=build/package/iOS/TVBox-iOS.xcarchive
+          rm -rf "$ARCHIVE"
+          if ! xcodebuild archive \
+              -project TVBox.xcodeproj \
+              -scheme TVBox-iOS \
+              -configuration Release \
+              -destination generic/platform=iOS \
+              -derivedDataPath build/DerivedData-iOS \
+              -archivePath "$ARCHIVE" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
+              $ICLOUD_SETTING $SIGN_IN_SETTING $VERSION_SETTING $BUILD_SETTING \
+              TRAKT_CLIENT_ID="${TRAKT_CLIENT_ID:-}" \
+              'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited)' \
+              > build/package/iOS/archive.log 2>&1; then
+            grep -E "error:|fatal error|^\*\*" build/package/iOS/archive.log | head -40
+            tail -80 build/package/iOS/archive.log
+            exit 1
+          fi
+      # Reads the switches back out of the built app rather than trusting the build settings, so the log states what
+      # the artifact actually carries.
+      - name: Report what the app was built with
+        run: |
+          app=build/package/iOS/TVBox-iOS.xcarchive/Products/Applications/TVBox-iOS.app
+          plval() { /usr/libexec/PlistBuddy -c "Print $1" "$app/Info.plist" 2>/dev/null || true; }
+          echo "YingxiaAppleSignIn: $(plval YingxiaAppleSignIn)"
+          echo "YingxiaTraktClientID: $([ -n "$(plval YingxiaTraktClientID)" ] && echo 'set (Trakt sign-in enabled)' || echo 'empty (Settings row shows greyed out)')"
+          echo "YingxiaAccountsServer: $(plval YingxiaAccountsServer)"
+          echo "CFBundleIdentifier: $(plval CFBundleIdentifier)"
+          echo "Version: $(plval CFBundleShortVersionString) ($(plval CFBundleVersion))"
+          ls "$app/DandanplayCredentials.plist" >/dev/null 2>&1 \
+            && echo 'DandanplayCredentials.plist: embedded (official danmaku available)' \
+            || echo 'DandanplayCredentials.plist: absent (official danmaku unavailable)'
+          # An unsigned archive carries no profile, so these entitlements only take effect once you sign the IPA
+          # with an App ID that has the matching capabilities.
+          echo "embedded.mobileprovision: $([ -e "$app/embedded.mobileprovision" ] && echo present || echo 'none - unsigned; your signing profile decides iCloud and Sign in with Apple')"
+      - name: Package unsigned IPA
+        run: Scripts/package-mobile-unsigned.sh build/package/iOS/TVBox-iOS.xcarchive
+      - name: Record source commit
+        run: git rev-parse HEAD > build/package/iOS/commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Yingxia-iOS-unsigned
+          path: |
+            build/package/iOS/*.ipa
+            build/package/iOS/*.ipa.sha256
+            build/package/iOS/commit.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

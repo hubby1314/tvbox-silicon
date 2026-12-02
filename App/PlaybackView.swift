@@ -1585,6 +1585,10 @@ import CoreAudio
         }
         externalSubtitles.cues = subtitles
         externalSubtitles.secondaryCues = secondarySubtitles
+        // The assistant translating subtitles is told the video's name: names and terms come out right.
+        let title: () -> String? = { [weak self] in self?.playing.map { $0.historyContext?.videoName ?? $0.name } }
+        subtitles.videoTitle = title
+        secondarySubtitles.videoTitle = title
         subtitles.secondary = secondarySubtitles
         externalSubtitles.player = player
         externalSubtitles.changed = { [weak self] in self?.followSubtitleDelay() }
@@ -1761,7 +1765,7 @@ import CoreAudio
     /// The subtitle lines the player's overlay draws (`SubtitleOverlay`).
     let subtitles = SubtitleCues()
     /// Shares the player's clock while keeping the second subtitle's source and timing independent.
-    let secondarySubtitles = SubtitleCues()
+    let secondarySubtitles = SubtitleCues(slot: .secondary)
     var secondarySubtitleTrack: String? { secondarySubtitles.secondaryTrackID }
 
     var secondarySubtitleTracks: [SubtitleCues.SecondaryTrack] {

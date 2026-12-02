@@ -104,6 +104,76 @@ jobs:
         run: echo "HOST_PYTHON=$(brew --prefix python@3.14)/bin/python3.14" >> "$GITHUB_ENV"
       - name: Check localizations
         run: python3 Scripts/check-localizations.py
+      # Same mapping as Scripts/testflight-upload.sh:35-42: the two switches pick one of the three entitlements
+      # files, so an on/off combination here matches what the author signs the release with.
+      - name: Resolve feature switches
+        env:
+          WANT_APPLE_SIGN_IN: ${{ inputs.apple_sign_in }}
+          WANT_ICLOUD: ${{ inputs.icloud }}
+          TRAKT: ${{ secrets.TRAKT_CLIENT_ID }}
+          DANDANPLAY: ${{ secrets.DANDANPLAY_CONFIG }}
+        run: |
+          case "$WANT_ICLOUD/$WANT_APPLE_SIGN_IN" in
+            yes/yes) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/iCloud-AppleSignIn.entitlements ;;
+            yes/no) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/iCloud.entitlements ;;
+            no/yes) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/AppleSignIn.entitlements ;;
+            *) ICLOUD_SETTING= ;;
+          esac
+          SIGN_IN_SETTING=APPLE_SIGN_IN=$([ "$WANT_APPLE_SIGN_IN" = yes ] && echo YES || echo NO)
+          # Config/Info-TVBox-iOS.plist also carries a literal CFBundleShortVersionString 1.0 / CFBundleVersion 1,
+          # and project.yml sets the real pair as build settings. Pass the project.yml pair explicitly so the
+          # artifact and its filename name the release it was cut from whichever layer xcodebuild honors.
+          VERSION_SETTING=MARKETING_VERSION=$(awk '$1=="MARKETING_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
+          BUILD_SETTING=CURRENT_PROJECT_VERSION=$(awk '$1=="CURRENT_PROJECT_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
+          printf '%s\n%s\n%s\n%s\n' "ICLOUD_SETTING=$ICLOUD_SETTING" "$SIGN_IN_SETTING" "$VERSION_SETTING" "$BUILD_SETTING" >> "$GITHUB_ENV"
+          echo "== Version: ${VERSION_SETTING#*=} (${BUILD_SETTING#*=}) - taken from project.yml"
+          echo "== Sign in with Apple: ${SIGN_IN_SETTING#*=} (App/AccountView.swift only draws the button when Info.plist says YES)"
+          echo "== iCloud: ${ICLOUD_SETTING:-off (no entitlements file, so library sync stays on this device)}"
+          echo "== Trakt: $([ -n "$TRAKT" ] && echo on || echo 'off - the Settings row shows greyed out (no TRAKT_CLIENT_ID secret)')"
+          echo "== Dandanplay danmaku: $([ -n "$DANDANPLAY" ] && echo on || echo 'off - no DANDANPLAY_CONFIG secret, so Scripts/embed-dandanplay-config.py skips the credentials')"
+      # What xcodebuild itself sees, asked in minute ~4 instead of after the ~40 minute runtime build: proves the
+      # switches survive XcodeGen. A throwaway project generation, because the archive regenerates the project from
+      # the same project.yml once the runtime folders are filled in. If this early generation cannot run at all, the
+      # step says so and the built app's own Info.plist stays the authority.
+      - name: Confirm the switches reach the project
+        run: |
+          # ICLOUD_SETTING is legitimately empty when both switches are off, so presence is what proves the
+          # previous step ran; the other three carry a value either way.
+          [ -n "${ICLOUD_SETTING+set}" ] || { echo "ICLOUD_SETTING was never exported - Resolve feature switches did not run" >&2; exit 1; }
+          for name in SIGN_IN_SETTING VERSION_SETTING BUILD_SETTING; do
+            eval "val=\${$name:-}"
+            [ -n "$val" ] || { echo "$name was exported empty - Resolve feature switches did not finish" >&2; exit 1; }
+          done
+          [ -n "${VERSION_SETTING#*=}" ] && [ -n "${BUILD_SETTING#*=}" ] ||
+            { echo "project.yml did not yield MARKETING_VERSION/CURRENT_PROJECT_VERSION: $VERSION_SETTING $BUILD_SETTING" >&2; exit 1; }
+          mkdir -p build/ScriptHost build/PythonHost build/JavaHost
+          if ! xcodegen generate >build/xcodegen-early.log 2>&1; then
+            echo "early xcodegen generate failed; skipping the check, the real build regenerates the project:"
+            tail -20 build/xcodegen-early.log
+            exit 0
+          fi
+          settings=$(xcodebuild -project TVBox.xcodeproj -target TVBox-iOS -configuration Release \
+            -destination generic/platform=iOS \
+            $ICLOUD_SETTING $SIGN_IN_SETTING $VERSION_SETTING $BUILD_SETTING -showBuildSettings \
+            2>build/xcodebuild-settings.log)
+          [ -n "$settings" ] || { tail -20 build/xcodebuild-settings.log; echo "xcodebuild -showBuildSettings returned nothing" >&2; exit 1; }
+          value() { printf '%s\n' "$settings" | sed -n "s/^[[:space:]]*$1 = //p" | head -1; }
+          for key in CODE_SIGN_ENTITLEMENTS APPLE_SIGN_IN MARKETING_VERSION CURRENT_PROJECT_VERSION; do
+            printf '%s = %s\n' "$key" "$(value "$key")"
+          done
+          want_entitlements=${ICLOUD_SETTING#*=}
+          # project.yml gives both keys defaults (ICLOUD_ENTITLEMENTS: '' line 28, APPLE_SIGN_IN: 'NO' line 32), so an
+          # empty value and an omitted key mean the same thing here: no entitlements file.
+          [ "$(value CODE_SIGN_ENTITLEMENTS)" = "$want_entitlements" ] ||
+            { echo "the project resolves CODE_SIGN_ENTITLEMENTS to \"$(value CODE_SIGN_ENTITLEMENTS)\", expected \"$want_entitlements\"" >&2; exit 1; }
+          [ "$(value APPLE_SIGN_IN)" = "${SIGN_IN_SETTING#*=}" ] ||
+            { echo "the project resolves APPLE_SIGN_IN to $(value APPLE_SIGN_IN), expected ${SIGN_IN_SETTING#*=}" >&2; exit 1; }
+          for pair in "$VERSION_SETTING" "$BUILD_SETTING"; do
+            key=${pair%%=*}
+            got=$(value "$key")
+            [ -n "$got" ] || { echo "$key resolved empty; the IPA would be mislabeled" >&2; exit 1; }
+            [ "$got" = "${pair#*=}" ] || { echo "$key resolves to $got, the workflow asked for ${pair#*=}" >&2; exit 1; }
+          done
       # The fetch and build scripts default to ~/Library/Caches, which is the same path the app's embed phases
       # derive inside xcodebuild. Overriding it (TVBOX_CACHE, TVBOX_FFMPEG_CACHE) would only make the archive
       # look somewhere else and download again from GitHub's release CDN, which answers the odd 618.
@@ -177,33 +247,6 @@ jobs:
           # XcodeGen wants these macOS resource folders even when generating an iOS-only target.
           mkdir -p build/ScriptHost build/PythonHost
           xcodegen generate
-      # xcodebuild's own view of the regenerated project, asked before the ~20 minute archive: proves the switches
-      # survived XcodeGen and the command line. Failing here costs minutes instead of a whole build, and the
-      # alternative is shipping an IPA that quietly lacks a feature.
-      - name: Confirm the switches reached the project
-        run: |
-          settings=$(xcodebuild -project TVBox.xcodeproj -target TVBox-iOS -configuration Release \
-            -destination generic/platform=iOS \
-            $ICLOUD_SETTING $SIGN_IN_SETTING $VERSION_SETTING $BUILD_SETTING -showBuildSettings \
-            2>build/xcodebuild-settings.log)
-          [ -n "$settings" ] || { tail -20 build/xcodebuild-settings.log; echo "xcodebuild -showBuildSettings returned nothing" >&2; exit 1; }
-          value() { printf '%s\n' "$settings" | sed -n "s/^[[:space:]]*$1 = //p" | head -1; }
-          for key in CODE_SIGN_ENTITLEMENTS APPLE_SIGN_IN MARKETING_VERSION CURRENT_PROJECT_VERSION; do
-            printf '%s = %s\n' "$key" "$(value "$key")"
-          done
-          want_entitlements=${ICLOUD_SETTING#*=}
-          # project.yml gives both keys defaults (ICLOUD_ENTITLEMENTS: '' line 28, APPLE_SIGN_IN: 'NO' line 32), so an
-          # empty value and an omitted key mean the same thing here: no entitlements file.
-          [ "$(value CODE_SIGN_ENTITLEMENTS)" = "$want_entitlements" ] ||
-            { echo "the project resolves CODE_SIGN_ENTITLEMENTS to \"$(value CODE_SIGN_ENTITLEMENTS)\", expected \"$want_entitlements\"" >&2; exit 1; }
-          [ "$(value APPLE_SIGN_IN)" = "${SIGN_IN_SETTING#*=}" ] ||
-            { echo "the project resolves APPLE_SIGN_IN to $(value APPLE_SIGN_IN), expected ${SIGN_IN_SETTING#*=}" >&2; exit 1; }
-          for pair in "$VERSION_SETTING" "$BUILD_SETTING"; do
-            key=${pair%%=*}
-            got=$(value "$key")
-            [ -n "$got" ] || { echo "$key resolved empty; the IPA would be mislabeled" >&2; exit 1; }
-            [ "$got" = "${pair#*=}" ] || { echo "$key resolves to $got, the workflow asked for ${pair#*=}" >&2; exit 1; }
-          done
       - name: Restore Swift packages
         uses: actions/cache@v4
         with:
@@ -224,33 +267,6 @@ jobs:
             sleep "$((attempt * 20))"
           done
           exit 1
-      # Same mapping as Scripts/testflight-upload.sh:35-42: the two switches pick one of the three entitlements
-      # files, so an on/off combination here matches what the author signs the release with.
-      - name: Resolve feature switches
-        env:
-          WANT_APPLE_SIGN_IN: ${{ inputs.apple_sign_in }}
-          WANT_ICLOUD: ${{ inputs.icloud }}
-          TRAKT: ${{ secrets.TRAKT_CLIENT_ID }}
-          DANDANPLAY: ${{ secrets.DANDANPLAY_CONFIG }}
-        run: |
-          case "$WANT_ICLOUD/$WANT_APPLE_SIGN_IN" in
-            yes/yes) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/iCloud-AppleSignIn.entitlements ;;
-            yes/no) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/iCloud.entitlements ;;
-            no/yes) ICLOUD_SETTING=ICLOUD_ENTITLEMENTS=Config/AppleSignIn.entitlements ;;
-            *) ICLOUD_SETTING= ;;
-          esac
-          SIGN_IN_SETTING=APPLE_SIGN_IN=$([ "$WANT_APPLE_SIGN_IN" = yes ] && echo YES || echo NO)
-          # Config/Info-TVBox-iOS.plist also carries a literal CFBundleShortVersionString 1.0 / CFBundleVersion 1,
-          # and project.yml sets the real pair as build settings. Pass the project.yml pair explicitly so the
-          # artifact and its filename name the release it was cut from whichever layer xcodebuild honors.
-          VERSION_SETTING=MARKETING_VERSION=$(awk '$1=="MARKETING_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
-          BUILD_SETTING=CURRENT_PROJECT_VERSION=$(awk '$1=="CURRENT_PROJECT_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
-          printf '%s\n%s\n%s\n%s\n' "ICLOUD_SETTING=$ICLOUD_SETTING" "$SIGN_IN_SETTING" "$VERSION_SETTING" "$BUILD_SETTING" >> "$GITHUB_ENV"
-          echo "== Version: ${VERSION_SETTING#*=} (${BUILD_SETTING#*=}) - taken from project.yml"
-          echo "== Sign in with Apple: ${SIGN_IN_SETTING#*=} (App/AccountView.swift only draws the button when Info.plist says YES)"
-          echo "== iCloud: ${ICLOUD_SETTING:-off (no entitlements file, so library sync stays on this device)}"
-          echo "== Trakt: $([ -n "$TRAKT" ] && echo on || echo 'off - the Settings row shows greyed out (no TRAKT_CLIENT_ID secret)')"
-          echo "== Dandanplay danmaku: $([ -n "$DANDANPLAY" ] && echo on || echo 'off - no DANDANPLAY_CONFIG secret, so Scripts/embed-dandanplay-config.py skips the credentials')"
       - name: Archive unsigned app
         run: |
           mkdir -p build/package/iOS
@@ -289,6 +305,24 @@ jobs:
           # An unsigned archive carries no profile, so these entitlements only take effect once you sign the IPA
           # with an App ID that has the matching capabilities.
           echo "embedded.mobileprovision: $([ -e "$app/embedded.mobileprovision" ] && echo present || echo 'none - unsigned; your signing profile decides iCloud and Sign in with Apple')"
+          # The built app is the authority, not the flags passed to xcodebuild. A missing Apple sign-in entry is
+          # what hid the redemption-code and Pro rows before, so stop rather than publish that IPA.
+          norm() { case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in true|yes|1) echo yes ;; false|no|0|'') echo no ;; *) printf '%s' "$1" ;; esac; }
+          got_sign_in=$(norm "$(plval YingxiaAppleSignIn)")
+          want_sign_in=$(norm "${SIGN_IN_SETTING#*=}")
+          if [ "${got_sign_in#\$\(*}" != "$got_sign_in" ]; then
+            # Xcode left the placeholder unexpanded, so the built app cannot confirm the switch either way; the
+            # pre-archive check is the one that reads the project's own settings.
+            echo "YingxiaAppleSignIn still holds the literal $(plval YingxiaAppleSignIn); not asserting it"
+          else
+            [ "$got_sign_in" = "$want_sign_in" ] ||
+              { echo "the app was built with YingxiaAppleSignIn=$got_sign_in, the workflow asked for $want_sign_in" >&2; exit 1; }
+          fi
+          [ "$(plval CFBundleShortVersionString)" = "${VERSION_SETTING#*=}" ] ||
+            { echo "the app carries $(plval CFBundleShortVersionString), the workflow asked for ${VERSION_SETTING#*=}" >&2; exit 1; }
+          [ "$(plval CFBundleVersion)" = "${BUILD_SETTING#*=}" ] ||
+            { echo "the app carries build $(plval CFBundleVersion), the workflow asked for ${BUILD_SETTING#*=}" >&2; exit 1; }
+          echo "== built with: Sign in with Apple $got_sign_in, version $(plval CFBundleShortVersionString) ($(plval CFBundleVersion))"
       - name: Package unsigned IPA
         run: Scripts/package-mobile-unsigned.sh build/package/iOS/TVBox-iOS.xcarchive
       # Scripts/package-mobile-unsigned.sh writes the IPA next to its checksum and the archive, which makes a

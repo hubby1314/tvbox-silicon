@@ -180,6 +180,8 @@ jobs:
       - name: Restore FFmpeg and LibASS
         uses: actions/cache@v4
         with:
+          # A failed run keeps what it built, so the next one starts from the cache
+          save-always: true
           path: |
             ~/Library/Caches/tvbox-ffmpeg
             ~/Library/Caches/tvbox-libass
@@ -191,6 +193,8 @@ jobs:
       - name: Restore Java host
         uses: actions/cache@v4
         with:
+          # A failed run keeps what it built, so the next one starts from the cache
+          save-always: true
           path: |
             build/JavaHost
             build/tools
@@ -201,11 +205,15 @@ jobs:
       - name: Restore nodejs-mobile framework
         uses: actions/cache@v4
         with:
+          # A failed run keeps what it built, so the next one starts from the cache
+          save-always: true
           path: ~/Library/Caches/tvbox-nodejs-mobile
           key: node-mobile-${{ runner.arch }}-${{ hashFiles('Scripts/fetch-node-mobile.sh') }}
       - name: Restore OpenJDK downloads
         uses: actions/cache@v4
         with:
+          # A failed run keeps what it built, so the next one starts from the cache
+          save-always: true
           path: |
             build/apple-runtime/boot-jdk
             build/apple-runtime/boot-jdk.tar.gz
@@ -215,6 +223,8 @@ jobs:
       - name: Restore Apple Python inputs and wheels
         uses: actions/cache@v4
         with:
+          # A failed run keeps what it built, so the next one starts from the cache
+          save-always: true
           path: build/apple-python
           key: apple-python-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-python.sh', 'Scripts/build-apple-python-wheels.sh', 'Runtime/PythonHost/requirements.txt') }}
       # These scripts skip work they find finished, so a cache hit turns a ~40 minute OpenJDK and native-binding
@@ -222,6 +232,8 @@ jobs:
       - name: Restore Apple runtime build outputs
         uses: actions/cache@v4
         with:
+          # A failed run keeps what it built, so the next one starts from the cache
+          save-always: true
           path: |
             build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/images
             build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/jdk
@@ -250,6 +262,8 @@ jobs:
       - name: Restore Swift packages
         uses: actions/cache@v4
         with:
+          # A failed run keeps what it built, so the next one starts from the cache
+          save-always: true
           path: build/DerivedData-iOS/SourcePackages
           key: spm-ios-${{ env.XCODE_VERSION }}-${{ hashFiles('project.yml') }}
           restore-keys: spm-ios-

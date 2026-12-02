@@ -137,7 +137,7 @@ jobs:
           Scripts/build-apple-ffmpeg.sh
           Scripts/build-apple-libass.sh
       - uses: actions/cache/save@v6
-        if: always() && steps.ffmpeg-cache.outputs.cache-hit == 'false'
+        if: always() && steps.ffmpeg-cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/Library/Caches/tvbox-ffmpeg
@@ -155,7 +155,7 @@ jobs:
       - name: Build Java host
         run: Scripts/build-java-host.sh
       - uses: actions/cache/save@v6
-        if: always() && steps.java-host-cache.outputs.cache-hit == 'false'
+        if: always() && steps.java-host-cache.outputs.cache-hit != 'true'
         with:
           path: |
             build/JavaHost
@@ -216,12 +216,12 @@ jobs:
           mkdir -p build/ScriptHost build/PythonHost
           xcodegen generate
       - uses: actions/cache/save@v6
-        if: always() && steps.node-cache.outputs.cache-hit == 'false'
+        if: always() && steps.node-cache.outputs.cache-hit != 'true'
         with:
           path: ~/Library/Caches/tvbox-nodejs-mobile
           key: node-mobile-${{ runner.arch }}-${{ hashFiles('Scripts/fetch-node-mobile.sh') }}
       - uses: actions/cache/save@v6
-        if: always() && steps.jdk-downloads-cache.outputs.cache-hit == 'false'
+        if: always() && steps.jdk-downloads-cache.outputs.cache-hit != 'true'
         with:
           path: |
             build/apple-runtime/boot-jdk
@@ -230,12 +230,12 @@ jobs:
             build/apple-runtime/support
           key: apple-jvm-downloads-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh') }}
       - uses: actions/cache/save@v6
-        if: always() && steps.apple-python-cache.outputs.cache-hit == 'false'
+        if: always() && steps.apple-python-cache.outputs.cache-hit != 'true'
         with:
           path: build/apple-python
           key: apple-python-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-python.sh', 'Scripts/build-apple-python-wheels.sh', 'Runtime/PythonHost/requirements.txt') }}
       - uses: actions/cache/save@v6
-        if: always() && steps.apple-runtime-cache.outputs.cache-hit == 'false'
+        if: always() && steps.apple-runtime-cache.outputs.cache-hit != 'true'
         with:
           path: |
             build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/images
@@ -276,7 +276,7 @@ jobs:
           done
           exit 1
       - uses: actions/cache/save@v6
-        if: always() && steps.spm-cache.outputs.cache-hit == 'false'
+        if: always() && steps.spm-cache.outputs.cache-hit != 'true'
         with:
           path: build/DerivedData-iOS/SourcePackages
           key: spm-ios-${{ env.XCODE_VERSION }}-${{ hashFiles('project.yml') }}

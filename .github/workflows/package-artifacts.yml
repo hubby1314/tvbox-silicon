@@ -389,7 +389,7 @@ jobs:
             { echo "release asset is $remote_size bytes, the IPA is $local_size" >&2; exit 1; }
           gh release edit "$RELEASE_TAG" --draft=false --title "Yingxia $APP_VERSION ($APP_BUILD) iOS 自建" --notes-file "$notes"
           gh release view "$RELEASE_TAG" --json tagName,url,assets \
-            --jq '"== \(url)  tag=\(.tagName)  assets=\([.assets[].name] | join(", "))"'
+            --jq '"== \(.url)  tag=\(.tagName)  assets=\([.assets[].name] | join(", "))"'
       # A run that produced no IPA should not leave this run's empty draft behind, but it also must not delete a
       # release an earlier successful run published. Whether this run created the release lives in $GITHUB_ENV,
       # which a step condition may not see, so the check is the first line of the script.

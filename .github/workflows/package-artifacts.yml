@@ -45,7 +45,6 @@ env:
   XCODE_VERSION: ${{ inputs.xcode || '27.1' }}
   JOBS: 4
   TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
-  DANDANPLAY_CONFIG: ${{ secrets.DANDANPLAY_CONFIG }}
 
 jobs:
   package-ios:
@@ -106,6 +105,16 @@ jobs:
           echo "== iCloud: ${ICLOUD_SETTING:-off (no entitlements file, so library sync stays on this device)}"
           echo "== Trakt: $([ -n "$TRAKT" ] && echo on || echo 'off - the Settings row shows greyed out (no TRAKT_CLIENT_ID secret)')"
           echo "== Dandanplay danmaku: $([ -n "$DANDANPLAY" ] && echo on || echo 'off - no DANDANPLAY_CONFIG secret, so Scripts/embed-dandanplay-config.py skips the credentials')"
+          # Scripts/embed-dandanplay-config.py reads DANDANPLAY_CONFIG as the PATH of a credentials file (the
+          # release machine keeps it at ~/.config/yingxia/dandanplay.json), not as the JSON itself. Write the
+          # secret out to a file and point the variable at it, or the archive's script phase treats the JSON
+          # text as a path, finds no file and embeds nothing.
+          if [ -n "$DANDANPLAY" ]; then
+            mkdir -p build/secrets
+            printf '%s\n' "$DANDANPLAY" > build/secrets/dandanplay.json
+            chmod 600 build/secrets/dandanplay.json
+            echo "DANDANPLAY_CONFIG=$PWD/build/secrets/dandanplay.json" >> "$GITHUB_ENV"
+          fi
       # The fetch and build scripts default to ~/Library/Caches, which is the same path the app's embed phases
       # derive inside xcodebuild. Overriding it (TVBOX_CACHE, TVBOX_FFMPEG_CACHE) would only make the archive
       # look somewhere else and download again from GitHub's release CDN, which answers the odd 618.

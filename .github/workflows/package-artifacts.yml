@@ -1,7 +1,7 @@
 name: Package iOS IPA
 
-# Artifact-only packaging for this fork: one unsigned arm64 IPA, published as a GitHub Release of the upstream
-# version it was built from. No TestFlight upload, no notarization, no signing credentials.
+# Artifact-only packaging for this fork: one unsigned arm64 IPA, uploaded as a workflow artifact of the
+# upstream version it was built from. No Release, no TestFlight upload, no notarization, no signing credentials.
 #
 # The app source needs an iOS 27 SDK: App/ExternalDisplay.swift uses UISceneAccessory scene accessories and
 # App/VideoEnhancement.swift reads the VideoToolbox frame-interpolation limits, and neither symbol is declared
@@ -32,18 +32,9 @@ on:
         required: true
         default: 'yes'
         options: ['yes', 'no']
-      # Publishes the IPA as a GitHub Release on top of the workflow artifact. Same version numbers as the app
-      # itself (project.yml): the release tag and title are derived from the built Info.plist, so a rebuild of the
-      # same upstream version replaces that release's asset instead of inventing a fork-only version.
-      release:
-        description: Publish a GitHub Release with the IPA
-        type: choice
-        required: true
-        default: 'yes'
-        options: ['yes', 'no']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: package-ios-${{ github.ref }}
@@ -62,36 +53,13 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Reserves the release in the first minute rather than the last: a fork whose Actions token is set to
-      # "Read repository contents" fails here in seconds instead of after the ~45 minute runtime build. The draft
-      # is rewritten from the built Info.plist at the end, and deleted if the run fails.
-      - name: Reserve the draft release
-        if: inputs.release == 'yes'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          version=$(awk '$1=="MARKETING_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
-          build=$(awk '$1=="CURRENT_PROJECT_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
-          tag="v$version-$build-ios"
-          title="Yingxia $version ($build) iOS 自建"
-          [ -n "$version" ] && [ -n "$build" ] || { echo "project.yml gave version=$version build=$build" >&2; exit 1; }
-          if gh release view "$tag" >/dev/null 2>&1; then
-            created=0
-            gh release edit "$tag" --draft=true --title "$title (重新构建中 run $GITHUB_RUN_NUMBER)"
-          else
-            created=1
-            gh release create "$tag" --draft --target "$(git rev-parse HEAD)" --title "$title (构建中 run $GITHUB_RUN_NUMBER)" \
-              --notes "本次运行 #${GITHUB_RUN_NUMBER} 正在构建，成功后自动更新。"
-          fi
-          printf '%s=%s\n' RELEASE_CREATED "$created" RELEASE_TAG "$tag" >> "$GITHUB_ENV"
-          echo "== draft release reserved: $tag (created by this run: $([ "$created" = 1 ] && echo yes || echo 'no, reusing the existing one'))"
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: ${{ env.XCODE_VERSION }}
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '19'
@@ -141,11 +109,13 @@ jobs:
       # The fetch and build scripts default to ~/Library/Caches, which is the same path the app's embed phases
       # derive inside xcodebuild. Overriding it (TVBOX_CACHE, TVBOX_FFMPEG_CACHE) would only make the archive
       # look somewhere else and download again from GitHub's release CDN, which answers the odd 618.
+      # save-always is deprecated (it never worked as intended): each cache is a restore/save pair instead.
+      # always() keeps the old contract — a failed run keeps what it built, so the next one starts from the
+      # cache — and the cache-hit guard skips a pointless re-save of the key the restore already hit.
       - name: Restore FFmpeg and LibASS
-        uses: actions/cache@v4
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v6
         with:
-          # A failed run keeps what it built, so the next one starts from the cache
-          save-always: true
           path: |
             ~/Library/Caches/tvbox-ffmpeg
             ~/Library/Caches/tvbox-libass
@@ -154,11 +124,17 @@ jobs:
         run: |
           Scripts/build-apple-ffmpeg.sh
           Scripts/build-apple-libass.sh
-      - name: Restore Java host
-        uses: actions/cache@v4
+      - uses: actions/cache/save@v6
+        if: always() && steps.ffmpeg-cache.outputs.cache-hit == 'false'
         with:
-          # A failed run keeps what it built, so the next one starts from the cache
-          save-always: true
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg
+            ~/Library/Caches/tvbox-libass
+          key: native-frameworks-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
+      - name: Restore Java host
+        id: java-host-cache
+        uses: actions/cache/restore@v6
+        with:
           path: |
             build/JavaHost
             build/tools
@@ -166,18 +142,24 @@ jobs:
           key: java-host-${{ runner.arch }}-${{ hashFiles('Scripts/build-java-host.sh', 'Runtime/JavaHost/**') }}
       - name: Build Java host
         run: Scripts/build-java-host.sh
-      - name: Restore nodejs-mobile framework
-        uses: actions/cache@v4
+      - uses: actions/cache/save@v6
+        if: always() && steps.java-host-cache.outputs.cache-hit == 'false'
         with:
-          # A failed run keeps what it built, so the next one starts from the cache
-          save-always: true
+          path: |
+            build/JavaHost
+            build/tools
+            Runtime/JavaHost/target
+          key: java-host-${{ runner.arch }}-${{ hashFiles('Scripts/build-java-host.sh', 'Runtime/JavaHost/**') }}
+      - name: Restore nodejs-mobile framework
+        id: node-cache
+        uses: actions/cache/restore@v6
+        with:
           path: ~/Library/Caches/tvbox-nodejs-mobile
           key: node-mobile-${{ runner.arch }}-${{ hashFiles('Scripts/fetch-node-mobile.sh') }}
       - name: Restore OpenJDK downloads
-        uses: actions/cache@v4
+        id: jdk-downloads-cache
+        uses: actions/cache/restore@v6
         with:
-          # A failed run keeps what it built, so the next one starts from the cache
-          save-always: true
           path: |
             build/apple-runtime/boot-jdk
             build/apple-runtime/boot-jdk.tar.gz
@@ -185,19 +167,17 @@ jobs:
             build/apple-runtime/support
           key: apple-jvm-downloads-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh') }}
       - name: Restore Apple Python inputs and wheels
-        uses: actions/cache@v4
+        id: apple-python-cache
+        uses: actions/cache/restore@v6
         with:
-          # A failed run keeps what it built, so the next one starts from the cache
-          save-always: true
           path: build/apple-python
           key: apple-python-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-python.sh', 'Scripts/build-apple-python-wheels.sh', 'Runtime/PythonHost/requirements.txt') }}
       # These scripts skip work they find finished, so a cache hit turns a ~40 minute OpenJDK and native-binding
       # cross-build into a download.
       - name: Restore Apple runtime build outputs
-        uses: actions/cache@v4
+        id: apple-runtime-cache
+        uses: actions/cache/restore@v6
         with:
-          # A failed run keeps what it built, so the next one starts from the cache
-          save-always: true
           path: |
             build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/images
             build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/jdk
@@ -223,11 +203,49 @@ jobs:
           # XcodeGen wants these macOS resource folders even when generating an iOS-only target.
           mkdir -p build/ScriptHost build/PythonHost
           xcodegen generate
-      - name: Restore Swift packages
-        uses: actions/cache@v4
+      - uses: actions/cache/save@v6
+        if: always() && steps.node-cache.outputs.cache-hit == 'false'
         with:
-          # A failed run keeps what it built, so the next one starts from the cache
-          save-always: true
+          path: ~/Library/Caches/tvbox-nodejs-mobile
+          key: node-mobile-${{ runner.arch }}-${{ hashFiles('Scripts/fetch-node-mobile.sh') }}
+      - uses: actions/cache/save@v6
+        if: always() && steps.jdk-downloads-cache.outputs.cache-hit == 'false'
+        with:
+          path: |
+            build/apple-runtime/boot-jdk
+            build/apple-runtime/boot-jdk.tar.gz
+            build/apple-runtime/mobile-support.zip
+            build/apple-runtime/support
+          key: apple-jvm-downloads-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh') }}
+      - uses: actions/cache/save@v6
+        if: always() && steps.apple-python-cache.outputs.cache-hit == 'false'
+        with:
+          path: build/apple-python
+          key: apple-python-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-python.sh', 'Scripts/build-apple-python-wheels.sh', 'Runtime/PythonHost/requirements.txt') }}
+      - uses: actions/cache/save@v6
+        if: always() && steps.apple-runtime-cache.outputs.cache-hit == 'false'
+        with:
+          path: |
+            build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/images
+            build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/jdk
+            build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/spec.gmk
+            build/apple-runtime/openjdk-mobile/build/macosx-host/images/jdk
+            build/apple-runtime/libffi-ios-3.4.8
+            build/apple-runtime/unicorn-tci-ios
+            build/apple-runtime/capstone-ios
+            build/apple-runtime/keystone-ios
+            build/apple-runtime/native-ios
+            build/apple-runtime/jna
+            build/apple-runtime/capstone
+            build/apple-runtime/keystone
+            build/apple-runtime/unidbg
+            build/apple-runtime/jna-headers
+            build/apple-runtime/jna-classes
+          key: apple-runtime-ios-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh', 'Scripts/build-apple-libffi.sh', 'Scripts/build-apple-interpreter.sh', 'Scripts/build-apple-native-bindings.sh', 'Runtime/AppleRuntime/patches/openjdk-apple-zero.patch', 'Runtime/AppleRuntime/patches/unidbg-unicorn-jni.patch') }}
+      - name: Restore Swift packages
+        id: spm-cache
+        uses: actions/cache/restore@v6
+        with:
           path: build/DerivedData-iOS/SourcePackages
           key: spm-ios-${{ env.XCODE_VERSION }}-${{ hashFiles('project.yml') }}
           restore-keys: spm-ios-
@@ -245,6 +263,11 @@ jobs:
             sleep "$((attempt * 20))"
           done
           exit 1
+      - uses: actions/cache/save@v6
+        if: always() && steps.spm-cache.outputs.cache-hit == 'false'
+        with:
+          path: build/DerivedData-iOS/SourcePackages
+          key: spm-ios-${{ env.XCODE_VERSION }}-${{ hashFiles('project.yml') }}
       - name: Archive unsigned app
         run: |
           mkdir -p build/package/iOS
@@ -316,94 +339,11 @@ jobs:
           mkdir -p build/package/release build/package/info
           cp build/package/iOS/*.ipa build/package/release/
           ls -l build/package/release
-      # Everything the release needs, read back out of the built app rather than the build settings, so the tag,
-      # the title and the notes cannot disagree with what is inside the IPA.
-      - name: Collect build info
-        run: |
-          app=build/package/iOS/TVBox-iOS.xcarchive/Products/Applications/TVBox-iOS.app
-          info=$app/Info.plist
-          # Same helper as Scripts/package-mac-release.sh:86.
-          pb() { /usr/libexec/PlistBuddy -c "Print $1" "$2" 2>/dev/null || true; }
-          IPA_PATH=$(ls build/package/release/*.ipa)
-          IPA_NAME=$(basename "$IPA_PATH")
-          IPA_SHA256=$(awk '{print $1}' "build/package/iOS/$IPA_NAME.sha256")
-          APP_VERSION=$(pb CFBundleShortVersionString "$info")
-          APP_BUILD=$(pb CFBundleVersion "$info")
-          APP_BUNDLE=$(pb CFBundleIdentifier "$info")
-          APP_SIGN_IN=$(pb YingxiaAppleSignIn "$info")
-          TRAKT_BAKED=$([ -n "$(pb YingxiaTraktClientID "$info")" ] && echo yes || echo no)
-          DANDANPLAY_BAKED=$([ -e "$app/DandanplayCredentials.plist" ] && echo yes || echo no)
-          printf '%s=%s\n' APP_VERSION "$APP_VERSION" APP_BUILD "$APP_BUILD" APP_BUNDLE "$APP_BUNDLE" \
-            APP_SIGN_IN "$APP_SIGN_IN" TRAKT_BAKED "$TRAKT_BAKED" DANDANPLAY_BAKED "$DANDANPLAY_BAKED" \
-            IPA_PATH "$IPA_PATH" IPA_NAME "$IPA_NAME" IPA_SHA256 "$IPA_SHA256" >> "$GITHUB_ENV"
-          git rev-parse HEAD > build/package/info/commit.txt
-          echo "== $IPA_NAME - version $APP_VERSION, build $APP_BUILD, commit $(cat build/package/info/commit.txt)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Yingxia-iOS-unsigned
           path: build/package/release/*.ipa
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
-      - name: Publish GitHub Release
-        if: inputs.release == 'yes'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          expected="v$APP_VERSION-$APP_BUILD-ios"
-          # The draft was reserved from project.yml before the build; the artifact is the authority. If they ever
-          # disagree, stop rather than attach an IPA to the wrong release.
-          [ "$expected" = "$RELEASE_TAG" ] ||
-            { echo "the IPA carries $expected but the draft release is $RELEASE_TAG" >&2; exit 1; }
-          notes=build/package/info/notes.md
-          cat > "$notes" <<EOF
-          自建未签名包 Yingxia $APP_VERSION ($APP_BUILD)，源码 $(cat build/package/info/commit.txt)，run #${GITHUB_RUN_NUMBER}。
-
-          | 项 | 值 |
-          | --- | --- |
-          | Bundle ID | $APP_BUNDLE |
-          | Sign in with Apple | $APP_SIGN_IN（签名用的 App ID 需带该能力） |
-          | iCloud 同步 | $([ -n "${ICLOUD_SETTING:-}" ] && echo yes || echo no) |
-          | Trakt | $([ "$TRAKT_BAKED" = yes ] && echo '已内置 Client ID' || echo '未打包 TRAKT_CLIENT_ID secret，设置里灰显不可用') |
-          | 弹幕（Dandanplay） | $([ "$DANDANPLAY_BAKED" = yes ] && echo '已内置凭证' || echo '未打包 DANDANPLAY_CONFIG secret，官方弹幕不可用') |
-          | 账号服务 | https://yingxia-accounts.getmegaportal.com（Sources/TVCore/Account.swift 内置） |
-          | SHA-256 | $IPA_SHA256 |
-
-          安装：IPA 未签名，需用自己的证书重签（AltStore / Sideloadly / esign 或 \`codesign\`）后安装。
-          EOF
-          # Drop any asset a previous run attached first: otherwise a failed upload here would leave that stale
-          # IPA sitting on the release, and the check below would read it as this run's success.
-          gh release delete-asset "$RELEASE_TAG" "$IPA_NAME" --yes >/dev/null 2>&1 || true
-          # A few hundred megabytes over the release upload API is the part most likely to need another go.
-          uploaded=0
-          for attempt in 1 2 3; do
-            if gh release upload "$RELEASE_TAG" "$IPA_PATH" --clobber; then uploaded=1; break; fi
-            echo "asset upload failed (attempt $attempt)"
-            sleep "$((attempt * 20))"
-          done
-          [ "$uploaded" = 1 ] || { echo "gave up uploading $IPA_NAME after 3 attempts" >&2; exit 1; }
-          # Same source of truth as the release notes: what the server holds must equal what we built.
-          remote_size=$(gh release view "$RELEASE_TAG" --json assets --jq ".assets[] | select(.name == \"$IPA_NAME\") | .size")
-          local_size=$(wc -c < "$IPA_PATH" | tr -d ' ')
-          [ "$remote_size" = "$local_size" ] ||
-            { echo "release asset is $remote_size bytes, the IPA is $local_size" >&2; exit 1; }
-          gh release edit "$RELEASE_TAG" --draft=false --title "Yingxia $APP_VERSION ($APP_BUILD) iOS 自建" --notes-file "$notes"
-          gh release view "$RELEASE_TAG" --json tagName,url,assets \
-            --jq '"== \(.url)  tag=\(.tagName)  assets=\([.assets[].name] | join(", "))"'
-      # A run that produced no IPA should not leave this run's empty draft behind, but it also must not delete a
-      # release an earlier successful run published. Whether this run created the release lives in $GITHUB_ENV,
-      # which a step condition may not see, so the check is the first line of the script.
-      - name: Drop the draft if the build failed
-        if: always() && failure() && inputs.release == 'yes'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # The step condition already filters on this; kept so a hand re-run cannot delete a good release.
-          [ "${RELEASE_CREATED:-0}" = 1 ] || exit 0
-          [ -n "${RELEASE_TAG:-}" ] || exit 0
-          # A draft release has no git tag until it is published, so --cleanup-tag answers 422 here every
-          # time; the release itself is already gone at that point and the next run reserves a fresh one.
-          gh release delete "$RELEASE_TAG" --cleanup-tag --yes ||
-            echo "== the draft is gone; its tag never existed (drafts grow a tag only on publish)"
-          echo "== removed the empty draft $RELEASE_TAG"
 

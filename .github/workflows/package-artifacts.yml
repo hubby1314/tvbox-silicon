@@ -125,7 +125,14 @@ jobs:
           # artifact and its filename name the release it was cut from whichever layer xcodebuild honors.
           VERSION_SETTING=MARKETING_VERSION=$(awk '$1=="MARKETING_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
           BUILD_SETTING=CURRENT_PROJECT_VERSION=$(awk '$1=="CURRENT_PROJECT_VERSION:"{gsub(/\047/,"",$2); print $2; exit}' project.yml)
-          printf '%s\n%s\n%s\n%s\n' "ICLOUD_SETTING=$ICLOUD_SETTING" "$SIGN_IN_SETTING" "$VERSION_SETTING" "$BUILD_SETTING" >> "$GITHUB_ENV"
+          # $GITHUB_ENV parses each line as KEY=value, and these values themselves carry a KEY= part
+          # (SIGN_IN_SETTING is "APPLE_SIGN_IN=YES"): rebuild the prefix, or the first half of the
+          # value becomes the exported variable name and the real one never exists.
+          printf '%s\n' \
+            "ICLOUD_SETTING=$ICLOUD_SETTING" \
+            "SIGN_IN_SETTING=$SIGN_IN_SETTING" \
+            "VERSION_SETTING=$VERSION_SETTING" \
+            "BUILD_SETTING=$BUILD_SETTING" >> "$GITHUB_ENV"
           echo "== Version: ${VERSION_SETTING#*=} (${BUILD_SETTING#*=}) - taken from project.yml"
           echo "== Sign in with Apple: ${SIGN_IN_SETTING#*=} (App/AccountView.swift only draws the button when Info.plist says YES)"
           echo "== iCloud: ${ICLOUD_SETTING:-off (no entitlements file, so library sync stays on this device)}"

@@ -143,6 +143,8 @@ jobs:
             ~/Library/Caches/tvbox-ffmpeg
             ~/Library/Caches/tvbox-libass
           key: native-frameworks-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
+      # The key hashes only build inputs: Scripts/build-java-host.sh regenerates Runtime/JavaHost/target, so a
+      # '**' glob over that directory would compute one key at restore and another at save and never hit.
       - name: Restore Java host
         id: java-host-cache
         uses: actions/cache/restore@v6
@@ -151,7 +153,7 @@ jobs:
             build/JavaHost
             build/tools
             Runtime/JavaHost/target
-          key: java-host-${{ runner.arch }}-${{ hashFiles('Scripts/build-java-host.sh', 'Runtime/JavaHost/**') }}
+          key: java-host-${{ runner.arch }}-${{ hashFiles('Scripts/build-java-host.sh', 'Runtime/JavaHost/pom.xml', 'Runtime/JavaHost/conversion-inputs.txt', 'Runtime/JavaHost/src/**', 'Runtime/sandbox/spider.sb') }}
       - name: Build Java host
         run: Scripts/build-java-host.sh
       - uses: actions/cache/save@v6
@@ -161,7 +163,7 @@ jobs:
             build/JavaHost
             build/tools
             Runtime/JavaHost/target
-          key: java-host-${{ runner.arch }}-${{ hashFiles('Scripts/build-java-host.sh', 'Runtime/JavaHost/**') }}
+          key: java-host-${{ runner.arch }}-${{ hashFiles('Scripts/build-java-host.sh', 'Runtime/JavaHost/pom.xml', 'Runtime/JavaHost/conversion-inputs.txt', 'Runtime/JavaHost/src/**', 'Runtime/sandbox/spider.sb') }}
       - name: Restore nodejs-mobile framework
         id: node-cache
         uses: actions/cache/restore@v6
@@ -196,6 +198,10 @@ jobs:
             build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/spec.gmk
             build/apple-runtime/openjdk-mobile/build/macosx-host/images/jdk
             build/apple-runtime/libffi-ios-3.4.8
+            # Scripts/build-apple-native-bindings.sh:47 compiles unicorn-jni.c against headers from this host
+            # clone, and it only re-clones when the iOS archive is missing — cache the clone or a restored
+            # archive skips the clone and the compile fails on 'unicorn/unicorn.h'.
+            build/apple-runtime/unicorn-tci
             build/apple-runtime/unicorn-tci-ios
             build/apple-runtime/capstone-ios
             build/apple-runtime/keystone-ios
@@ -206,7 +212,7 @@ jobs:
             build/apple-runtime/unidbg
             build/apple-runtime/jna-headers
             build/apple-runtime/jna-classes
-          key: apple-runtime-ios-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh', 'Scripts/build-apple-libffi.sh', 'Scripts/build-apple-interpreter.sh', 'Scripts/build-apple-native-bindings.sh', 'Runtime/AppleRuntime/patches/openjdk-apple-zero.patch', 'Runtime/AppleRuntime/patches/unidbg-unicorn-jni.patch') }}
+          key: apple-runtime-ios-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh', 'Scripts/build-apple-libffi.sh', 'Scripts/build-apple-interpreter.sh', 'Scripts/build-apple-native-bindings.sh', 'Runtime/AppleRuntime/**') }}
       - name: Build embedded runtimes
         run: |
           Scripts/package-apple-runtime.sh ios
@@ -243,6 +249,10 @@ jobs:
             build/apple-runtime/openjdk-mobile/build/ios-aarch64-zero-release/spec.gmk
             build/apple-runtime/openjdk-mobile/build/macosx-host/images/jdk
             build/apple-runtime/libffi-ios-3.4.8
+            # Scripts/build-apple-native-bindings.sh:47 compiles unicorn-jni.c against headers from this host
+            # clone, and it only re-clones when the iOS archive is missing — cache the clone or a restored
+            # archive skips the clone and the compile fails on 'unicorn/unicorn.h'.
+            build/apple-runtime/unicorn-tci
             build/apple-runtime/unicorn-tci-ios
             build/apple-runtime/capstone-ios
             build/apple-runtime/keystone-ios
@@ -253,7 +263,7 @@ jobs:
             build/apple-runtime/unidbg
             build/apple-runtime/jna-headers
             build/apple-runtime/jna-classes
-          key: apple-runtime-ios-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh', 'Scripts/build-apple-libffi.sh', 'Scripts/build-apple-interpreter.sh', 'Scripts/build-apple-native-bindings.sh', 'Runtime/AppleRuntime/patches/openjdk-apple-zero.patch', 'Runtime/AppleRuntime/patches/unidbg-unicorn-jni.patch') }}
+          key: apple-runtime-ios-${{ runner.arch }}-${{ hashFiles('Scripts/build-apple-jvm.sh', 'Scripts/build-apple-libffi.sh', 'Scripts/build-apple-interpreter.sh', 'Scripts/build-apple-native-bindings.sh', 'Runtime/AppleRuntime/**') }}
       - name: Restore Swift packages
         id: spm-cache
         uses: actions/cache/restore@v6

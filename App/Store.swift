@@ -22,12 +22,18 @@ import TVCore
     private(set) var playbackHistory: PlaybackHistory
     private(set) var playbackDefaults: UserDefaults
     private(set) var pinnedSources: PinnedSources
+    /// Watch Now's row order and the sources whose home rows it shows (#3808).
+    private(set) var watchNowLayout: WatchNowLayout
     private(set) var hiddenSources: HiddenSources
     /// Which sources searches ask, apart from hiding (#1552).
     private(set) var searchSources: SearchSources
     /// Live platforms and playlists the viewer turned off (#601, #837).
     private(set) var hiddenLiveSources: HiddenLiveSources
     private(set) var sourceOrder: SourceOrder
+    /// The viewer's own source groups (#3670).
+    private(set) var sourceFolders: SourceFolders
+    /// Check Sources (#3626): kept here so a check goes on while its page is closed.
+    let sourceCheck = SourceCheck()
     /// Keeps the viewer's library the same on their other devices; nil for tests and QA's isolated data. Only the main
     /// profile's library syncs: it is suspended while another profile is open.
     let cloudSync: CloudSync?
@@ -174,6 +180,9 @@ import TVCore
     /// The tab Search was opened from (Watch Now's index cards search in place, #3242). Non-nil only while that
     /// search was entered from another tab, so an edge swipe can take the viewer back; cleared once it does.
     var sectionBeforeSearch: AppSection?
+    /// Counts video searches started from code (`searchVideos`). Search's stack goes back to its results on each: a
+    /// player's Change Source, closed over a title's page on that stack, left the page on screen (#3728).
+    private(set) var videoSearches = 0
     /// A page the assistant opened, waiting for its section's stack to push it (App/Agent/Tools/AgentNavigation.swift).
     var agentPage: AgentPageRequest?
     /// A Settings row the assistant opened (`settings_open`): Settings scrolls to it and highlights it, as a search
@@ -189,7 +198,7 @@ import TVCore
     }
     /// Where the app opens: the launch page, unless it is hidden now (Music before extras, Manga or Novels with no
     /// list), which would open on a tab that isn't there.
-    private var openingSection: AppSection {
+    var openingSection: AppSection {
         launchSection.flatMap { hiddenSections.contains($0) ? nil : $0 } ?? .home
     }
     /// The Mac sidebar folds away while the manga reader fills the window, and comes back when it closes.
@@ -252,6 +261,8 @@ import TVCore
             return config.sites.contains { $0.sourceKey == context.sourceKey && $0.origin(or: config.origin) == context.origin }
         }
     }
+    /// Continue Watching: the visible history but titles marked watched (#3833), which leave it until played again.
+    var continueWatching: [PlaybackHistoryEntry] { visibleHistory.filter { !$0.isWatched } }
     /// Favorites whose source is still in the current subscription, mirroring `visibleHistory`: a favorite from a
     /// disabled subscription is hidden until that subscription is back on, instead of failing at tap time (#2783).
     /// Display-only, so re-enabling restores the titles. Live, music and cloud favorites have no subscription
@@ -293,7 +304,7 @@ import TVCore
     private func currentSiteListStamp() -> String {
         let imported = subscription?.importedAt.timeIntervalSince1970 ?? 0
         let entries = subscriptions.map { "\($0.address)=\($0.enabled)=\($0.name)" }.joined(separator: "\n")
-        return "\(subscription?.origin.absoluteString ?? "")|\(imported)|\(subscription?.sites.count ?? 0)|\(entries)|\(pinnedSources.revision)|\(hiddenSources.revision)|\(sourceOrder.revision)"
+        return "\(subscription?.origin.absoluteString ?? "")|\(imported)|\(subscription?.sites.count ?? 0)|\(entries)|\(pinnedSources.revision)|\(hiddenSources.revision)|\(sourceOrder.revision)|\(sourceFolders.revision)"
     }
     private var persistsChanges: Bool { !Self.isolated(baseDefaults) }
     /// QA's `-qaIsolatedData` runs, which save nothing of the library.
@@ -334,6 +345,7 @@ import TVCore
         // A saved launch page beats Watch Now; QA's forced section still overrides it later.
         launchSection = AppSection(rawValue: library.defaults.string(forKey: "launchSection") ?? "")
         pinnedSources = PinnedSources(defaults: library.playback)
+        watchNowLayout = WatchNowLayout(defaults: library.playback, legacy: defaults)
         hiddenSources = HiddenSources(defaults: library.playback)
         searchSources = SearchSources(defaults: library.playback)
         hiddenLiveSources = HiddenLiveSources(defaults: library.playback)
@@ -341,6 +353,7 @@ import TVCore
         WebSniff.install(WKWebSniffer())
         #endif
         sourceOrder = SourceOrder(defaults: library.playback)
+        sourceFolders = SourceFolders(defaults: library.playback)
         cloudSync = defaults === UserDefaults.standard && !Self.isolated(defaults) ? CloudSync() : nil
         favorites = Favorites(defaults: library.defaults)
         playlists = MusicPlaylists(defaults: library.defaults)
@@ -376,10 +389,27 @@ import TVCore
         }
         // Songs that were downloading when the app quit carry on.
         MusicDownloadLibrary.shared.wake()
+        #if !os(tvOS)
+        // And comic chapters (#3700), their failures worded as the comic pages word them.
+        ComicDownloadLibrary.shared.describe = { error in
+            // Komiic's daily page quota (402), or a site asking to slow down.
+            if case .http(let status)? = error as? TVError, status == 402 || status == 429 {
+                return L10n.text("The site limits how many pages can be fetched. Try again later.")
+            }
+            return error.mangaMessage
+        }
+        ComicDownloadLibrary.shared.wake()
+        #endif
         setUpListening()
+        // A liked song keeps the cover and catalogs found for it while it played (#3865).
+        music.trackWidened = { [weak self] track in self?.favorites.widen(track) }
         if profile.isMain { setUpCloudSync() } else { cloudSync?.isSuspended = true }
         // The launch page (#1673), now that every list that hides a section is read.
         section = openingSection
+        // Update on Launch (#3710): opening a profile runs this, but the app's own launch never did,
+        // so the setting only took effect after a profile switch. A switch right after launch is a
+        // no-op here: both calls guard on `importing`, and `openProfile` refuses the current profile.
+        Task { await restoreSubscription(); await autoUpdateSubscriptions() }
     }
     /// Reads the open profile's subscription list and the saved copy of each, then merges them.
     private func loadSubscriptions(resetting: Bool) {
@@ -435,10 +465,12 @@ import TVCore
         playbackHistory = library.history
         profileFolder = library.folder
         pinnedSources = PinnedSources(defaults: library.playback)
+        watchNowLayout = WatchNowLayout(defaults: library.playback, legacy: baseDefaults)
         hiddenSources = HiddenSources(defaults: library.playback)
         searchSources = SearchSources(defaults: library.playback)
         hiddenLiveSources = HiddenLiveSources(defaults: library.playback)
         sourceOrder = SourceOrder(defaults: library.playback)
+        sourceFolders = SourceFolders(defaults: library.playback)
         favorites = Favorites(defaults: library.defaults)
         playlists = MusicPlaylists(defaults: library.defaults)
         followedShows = FollowedShows(defaults: library.defaults)
@@ -665,7 +697,13 @@ import TVCore
     /// `address` is one typed in Settings, or one a link or a file handed over; `name` labels it the way a
     /// typed name does, and stays empty for a file.
     func importSubscription(address: String? = nil, name: String? = nil) async {
-        guard !importing else { return }
+        guard !importing else {
+            // A refresh, restore or another import is running: say so instead of dropping the import
+            // silently, which read as "Confirm does nothing" while the sheet dismissed as if it had
+            // worked (#3683).
+            importError = L10n.text("Another import or refresh is running. Try again when it finishes.")
+            return
+        }
         importing = true; importError = nil; notice = nil
         defer { importing = false }
         var typed = (address ?? subscriptionAddress).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -725,6 +763,18 @@ import TVCore
     /// Adds a subscription, or one spider script, from a file the viewer picked. The file is copied
     /// into the app (see `ImportedFiles`) and then added like an address.
     func importSubscriptionFile(_ file: URL) async { await importSubscriptionFiles([file]) }
+
+    /// The file picker's answer. When the picker could not hand the files over, it says why instead of doing nothing
+    /// (#3683: the picked script was ticked, Open closed the picker, and nothing was added or shown).
+    func importSubscriptionFiles(_ result: Result<[URL], Error>) async {
+        switch result {
+        case .success(let files): await importSubscriptionFiles(files)
+        case .failure(let error as CocoaError) where error.code == .userCancelled: break
+        case .failure(let error):
+            Diagnostics.shared.failure("subscription", "file picker", error)
+            importError = L10n.text("Import failed: %@", error.localizedDescription)
+        }
+    }
 
     /// Adds subscriptions from files the viewer picked, taking every file into the app first (#2902): a JSON that
     /// references a sibling script (a bare `api` like `视频1.js`) only works when that script sits next to it in
@@ -843,13 +893,16 @@ import TVCore
     }
     private func moveSavedState(from old: URL, to new: URL) {
         pinnedSources.moveOrigin(from: old, to: new)
+        watchNowLayout.moveOrigin(from: old, to: new)
         hiddenSources.moveOrigin(from: old, to: new)
         searchSources.moveOrigin(from: old, to: new)
         sourceOrder.moveOrigin(from: old, to: new)
+        sourceFolders.moveOrigin(from: old, to: new)
         SourceHealth.shared.moveOrigin(from: old, to: new)
         playbackHistory.moveOrigin(from: old, to: new)
         favorites.moveOrigin(from: old, to: new)
         EpisodeSkipSettings.moveOrigin(from: old, to: new, defaults: playbackDefaults)
+        TitleSpeed.moveOrigin(from: old, to: new, defaults: playbackDefaults)
     }
     func removeSubscription(_ entry: SubscriptionEntry) { removeSubscriptions([entry.address]) }
     /// Removes several subscriptions and their saved copies, then merges what is left once.
@@ -959,8 +1012,8 @@ import TVCore
     /// devices. Continue Watching changes every few seconds while a video plays, so it waits longer between writes.
     private func setUpCloudSync() {
         guard let sync = cloudSync else { return }
-        let favorites = favorites, history = playbackHistory, pinned = pinnedSources, hidden = hiddenSources, order = sourceOrder
-        let hiddenLive = hiddenLiveSources, searched = searchSources
+        let favorites = favorites, history = playbackHistory, pinned = pinnedSources, hidden = hiddenSources, order = sourceOrder, folders = sourceFolders
+        let hiddenLive = hiddenLiveSources, searched = searchSources, watchNow = watchNowLayout
         let followed = followedShows
         let titles = followedTitles
         sync.register("favorites", current: { favorites.syncValues }, apply: { favorites.adopt($0) })
@@ -977,6 +1030,7 @@ import TVCore
                           Task { await self?.restoreSubscription() }
                       })
         sync.register("pinnedSources", current: { CloudSync.ranks(pinned.savedKeys) }, apply: { pinned.adopt(CloudSync.ordered($0)) })
+        sync.register("watchNowLayout", current: { CloudSync.ranks(watchNow.savedKeys) }, apply: { watchNow.adopt(CloudSync.ordered($0)) })
         sync.register("hiddenSources", current: { Dictionary(hidden.savedKeys.map { ($0, true) }, uniquingKeysWith: { first, _ in first }) },
                       apply: { hidden.adopt($0.sorted { ($0.stamp, $0.id) < ($1.stamp, $1.id) }.map(\.id)) })
         sync.register("searchSources", current: { Dictionary(searched.syncItems.map { ($0, true) }, uniquingKeysWith: { first, _ in first }) },
@@ -986,6 +1040,7 @@ import TVCore
         sync.register("sourceOrder", current: { CloudSync.ranks(order.savedKeys) }, apply: { order.adopt(CloudSync.ordered($0)) })
         // Only "on" is an item: a new device's default (off) is no change, so it can't switch the order off everywhere.
         sync.register("sourceOrderOn", current: { order.enabled ? ["on": true] : [:] }, apply: { if order.enabled == $0.isEmpty { order.enabled = !$0.isEmpty } })
+        sync.register("sourceFolders", current: { folders.syncValues }, apply: { folders.adopt($0.map(\.value)) })
         // AList, WebDAV and Emby servers, by address only: passwords stay in the local file (#2884).
         sync.register("alistServers", current: { AListServers.syncValues }, apply: { AListServers.adopt($0) })
         favorites.onChange = { sync.changed("favorites") }
@@ -993,10 +1048,12 @@ import TVCore
         titles.onChange = { sync.changed("followedTitles") }
         history.onChange = { sync.changed("history") }
         pinned.onChange = { sync.changed("pinnedSources") }
+        watchNow.onChange = { sync.changed("watchNowLayout") }
         hidden.onChange = { sync.changed("hiddenSources") }
         hiddenLive.onChange = { sync.changed("hiddenLiveSources") }
         searched.onChange = { sync.changed("searchSources") }
         order.onChange = { sync.changed("sourceOrder"); sync.changed("sourceOrderOn") }
+        folders.onChange = { sync.changed("sourceFolders") }
         if alistServersObserver == nil {
             alistServersObserver = NotificationCenter.default.addObserver(forName: AListServers.changed, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.cloudSync?.changed("alistServers") }
@@ -1073,13 +1130,14 @@ import TVCore
     private var openLibrary: BackupLibrary {
         BackupLibrary(defaults: defaults, favorites: favorites, playlists: playlists, followedShows: followedShows,
                       followedTitles: followedTitles, history: playbackHistory, pinned: pinnedSources, hidden: hiddenSources,
-                      search: searchSources, hiddenLive: hiddenLiveSources, order: sourceOrder)
+                      search: searchSources, hiddenLive: hiddenLiveSources, order: sourceOrder,
+                      watchNow: watchNowLayout, folders: sourceFolders)
     }
 
     /// Another profile's library, from what it saved.
     private func storedLibrary(_ profile: Profile) -> BackupLibrary {
         let library = Self.library(for: profile, base: baseDefaults)
-        return BackupLibrary(defaults: library.defaults, playback: library.playback, history: library.history)
+        return BackupLibrary(defaults: library.defaults, playback: library.playback, history: library.history, legacy: baseDefaults)
     }
 
     /// A backup of every profile and of the sources and servers added for the whole app. The libraries are read here, on
@@ -1205,6 +1263,7 @@ import TVCore
         CloudSources.current = enabled.first(where: CloudSources.accepts)
         subscription = Subscription.merge(enabled)?.withCloudFiles().withLivePlugins()
         HostRedirects.shared.update(subscription?.hostRedirects ?? [])
+        EncryptedDNS.shared.update(subscription?.dohProviders ?? [])
         refreshOtherProfileExtras()
         if let subscription {
             // Older downloads only had the last episode in Continue Watching. Keep that position before the
@@ -1223,6 +1282,8 @@ import TVCore
             let visible = subscription.sites.filter { !hiddenSources.contains($0, origin: subscription.origin) }
             let origin = subscription.origin, spider = subscription.spiderURL
             Task { await PluginConversionAhead.shared.schedule(sites: visible, origin: origin, spider: spider) }
+            // Opens the source watched last before the viewer goes back to it (#3796).
+            if let entry = playbackHistory.entries.first, let client = historyClient(entry) { PluginWarmUp.start(client) }
             #endif
         }
     }
@@ -1234,17 +1295,21 @@ import TVCore
         guard let config = subscription else { return }
         let keyword = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
-        // Incognito (#3021): searched, but not added to Recent Searches.
-        if Incognito.remembers {
-            let old = defaults.data(forKey: "videoSearchHistory").flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
-            defaults.set(try? JSONEncoder().encode(Array(([keyword] + old.filter { $0 != keyword }).prefix(20))), forKey: "videoSearchHistory")
-        }
+        rememberVideoSearch(keyword)
         searchModel.search(keyword, config: config) { [weak self] site in
             self?.leftOutOfSearch(site, origin: config.origin) ?? false
         }
         // Remember where this search came from so Global Search's edge swipe can go back (#3242).
         if section != .search { sectionBeforeSearch = section }
+        videoSearches += 1
         section = .search
+    }
+    /// Adds a video search to Recent Searches: Global Search's, which a source's own search shares (#3854).
+    /// Incognito (#3021): searched, but not added.
+    func rememberVideoSearch(_ text: String) {
+        guard Incognito.remembers else { return }
+        let old = SearchHistory.decode(defaults.data(forKey: "videoSearchHistory") ?? Data())
+        defaults.set(SearchHistory.encode(SearchHistory.adding(text, to: old)), forKey: "videoSearchHistory")
     }
     func toggleFavorite(_ channel: Channel) { favorites.toggle(.live(channel)) }
     func isFavorite(_ channel: Channel) -> Bool { favorites.contains(.live(channel)) }
@@ -1348,7 +1413,8 @@ import TVCore
         if stamp == siteListStamp, let cached = groupsCache[includeHidden] { return cached }
         guard let config = subscription else { return [] }
         let pins = pinnedSources.arrange(config.sites, origin: config.origin).filter { pinnedSources.contains($0, origin: config.origin) }
-        var groups = SourceGroups.make(entries: subscriptions, documents: documents, builtIns: config.sites.filter(\.isBuiltIn), builtInOrigin: config.origin, mergedSites: config.sites, pinOrder: pins, userHidden: { hiddenSources.contains($0, origin: config.origin) }, includeHidden: includeHidden, jarURL: config.spiderURL)
+        var groups = SourceGroups.make(entries: subscriptions, documents: documents, builtIns: config.sites.filter(\.isBuiltIn), builtInOrigin: config.origin, mergedSites: config.sites, pinOrder: pins, userHidden: { hiddenSources.contains($0, origin: config.origin) }, includeHidden: includeHidden, jarURL: config.spiderURL,
+                                        folders: sourceFolders.folders, folderKey: { SourceFolders.key($0, origin: config.origin) })
         // The viewer's own order, while it is on, orders the sources inside each group too.
         if sourceOrder.enabled { groups = sourceOrder.arrange(groups, origin: config.origin) }
         rememberSiteLists(stamp)
@@ -1369,17 +1435,24 @@ import TVCore
     private func episodeChannel(_ resolved: Channel, video: Video, episode: Episode, client: CatalogClient,
                                 resumePosition: Double? = nil) -> Channel {
         let context = PlaybackHistoryContext(origin: client.origin, site: client.site, video: video, episode: episode)
-        return Channel(name: context.displayName, group: resolved.group, url: resolved.url,
-                       logo: resolved.logo, headers: resolved.headers, skipScope: context.id,
-                       historyContext: context, resumePosition: resumePosition, subtitles: resolved.subtitles, skips: resolved.skips,
-                       bilibiliPart: client.site.isBilibili ? BilibiliAPI.Part(address: episode.address) : nil)
+        var channel = Channel(name: context.displayName, group: resolved.group, url: resolved.url,
+                              logo: resolved.logo, headers: resolved.headers, skipScope: context.id,
+                              historyContext: context, resumePosition: resumePosition, subtitles: resolved.subtitles, skips: resolved.skips,
+                              bilibiliPart: client.site.isBilibili ? BilibiliAPI.Part(address: episode.address) : nil)
+        channel.qualities = resolved.qualities
+        channel.quality = resolved.quality
+        return channel
     }
 
     /// The video and its episode list, for the player's episode buttons and the next episode.
     private func remember(_ video: Video, client: CatalogClient, for channel: Channel) {
         guard let context = channel.historyContext else { return }
-        if let data = try? JSONEncoder().encode(video) {
-            MediaCache.shared.store(data, for: "detail", kind: .catalog, scope: context.id, ttl: 6 * 3600, ticket: MediaCache.shared.ticket())
+        // Encoded and written off the main thread (#3784): a long episode list is a large file.
+        let ticket = MediaCache.shared.ticket(), scope = context.id
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(video) {
+                MediaCache.shared.store(data, for: "detail", kind: .catalog, scope: scope, ttl: 6 * 3600, ticket: ticket)
+            }
         }
         // The Episodes menu's short labels (#318): kept from the episode before on the same video, else worked out off the
         // main thread.
@@ -1501,10 +1574,12 @@ import TVCore
         // The first bytes of this link were fetched while the last episode played: play from the local copy,
         // which answers at once and passes the rest of the stream through from the source.
         if precacheNext, let local = await StreamPrecache.shared.served(resolved.url), local != resolved.url {
+            let qualities = resolved.qualities, quality = resolved.quality
             resolved = Channel(name: resolved.name, group: resolved.group, url: local, logo: resolved.logo, headers: [:],
                                skipScope: resolved.skipScope, historyContext: resolved.historyContext,
                                resumePosition: resolved.resumePosition, subtitles: resolved.subtitles,
                                skips: resolved.skips, bilibiliPart: resolved.bilibiliPart)
+            resolved.qualities = qualities; resolved.quality = quality
             Diagnostics.shared.record(.info, "catalog", "next episode starts from its precached prefix")
         }
         return resolved
@@ -1620,6 +1695,55 @@ import TVCore
         return true
     }
 
+    /// Plays the episode `channel` plays in another of the qualities its source offers, from where it is now, and keeps
+    /// that quality for the source (#2371, #2500, #3072). The source is asked again: the plan's addresses can be
+    /// short-lived. When the other quality doesn't play, the player says so, and Try Again resolves the source's
+    /// remembered quality again.
+    func switchQuality(to name: String, from channel: Channel, session: PlaybackSession) {
+        guard playing == channel, name != channel.quality, channel.qualities.contains(name),
+              let context = channel.historyContext, let catalog = catalog(for: channel),
+              let episode = catalog.video.episodes.first(where: { $0.id == context.episodeID && $0.flag == context.episodeFlag })
+                ?? catalog.video.episodes.first(where: { $0.id == context.episodeID }) else { return }
+        session.saveHistory()
+        let resume = session.position > 1 ? session.position : channel.resumePosition
+        cancelEpisodeSelection()
+        let request = episodeRequest
+        resolvingEpisode = episode; episodeError = nil
+        session.beginQualitySwitch(to: name)
+        episodeTask = Task { [weak self, weak session] in
+            guard let self else { return }
+            defer { if self.episodeRequest == request { self.resolvingEpisode = nil; self.episodeTask = nil } }
+            do {
+                let plan = try await catalog.client.preparePlayback(episode)
+                guard let choice = plan.choices.first(where: { $0.name == name }) else {
+                    throw TVError.unsupported(L10n.text("The source no longer offers this quality for this episode."))
+                }
+                let resolved = try await catalog.client.resolvePlayback(plan, choice: choice)
+                guard !Task.isCancelled, self.episodeRequest == request, self.playing == channel else { return }
+                // The next episode resolved ahead is in the quality before: it is resolved again, in this one.
+                self.nextAheadTask?.task.cancel(); self.nextAheadTask = nil; self.nextAhead = nil; self.precacheFor = nil
+                let fresh = self.catalogChannel(resolved, video: catalog.video, episode: episode, client: catalog.client, resumePosition: resume)
+                self.playing = fresh
+                // Kept for the source once its picture shows: a source can hand over an address that then doesn't play,
+                // and Try Again on that failure should play the quality kept before, not this one again.
+                let site = catalog.client.site.key
+                Task { [weak self] in
+                    for _ in 0..<240 {
+                        try? await Task.sleep(for: .milliseconds(500))
+                        guard let self, self.playing == fresh else { return }
+                        if PlaybackSession.current?.showsPicture == true { return RememberedQuality.remember(choice.name, for: site) }
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, self.episodeRequest == request, self.playing == channel else { return }
+                Diagnostics.shared.failure("catalog", "quality \(catalog.client.reportContext) flag=\(episode.flag)", error)
+                let reason = ErrorPresentation.reason(for: error)
+                self.episodeError = reason
+                session?.lineSwitchFailed(reason)
+            }
+        }
+    }
+
     func selectEpisode(_ episode: Episode, from channel: Channel, failed: ((String) -> Void)? = nil) {
         guard playing == channel, let catalog = catalog(for: channel),
               catalog.video.episodes.contains(episode) else { return }
@@ -1680,6 +1804,12 @@ import TVCore
         return CloudFilesSource.drive(sourceKey: entry.context.sourceKey).map { CloudFilesSource.client($0, origin: entry.context.origin) }
     }
 
+    /// A watched episode of a listening source (#289) resumes in the music player. On an iPhone its watch page isn't
+    /// opened first: the player covered it at once and left it behind, so the page flashed (#3407).
+    func resumesInMusicPlayer(_ entry: PlaybackHistoryEntry, client: CatalogClient) -> Bool {
+        AudioSources.isCandidate(client.site) && !AudioSourceVerdicts(defaults: playbackDefaults).showsVideo(entry.context)
+    }
+
     func resumeHistory(_ entry: PlaybackHistoryEntry) async {
         resumingHistoryID = entry.id
         defer { if resumingHistoryID == entry.id, !Task.isCancelled { resumingHistoryID = nil } }
@@ -1732,7 +1862,22 @@ import TVCore
                 video = try await client.detail(entry.context.videoID)
                 guard let refreshed = entry.context.episode(in: video.episodes) else { throw error }
                 episode = refreshed
-                channel = try await client.playback(refreshed)
+                let firstError = error
+                do {
+                    channel = try await client.playback(refreshed)
+                } catch {
+                    // The saved line's plugin failed (a drive's quota, a dead share) while another line of
+                    // the same episode may play (#3513): try each other line in turn, and only surface the
+                    // saved line's error when none of them plays.
+                    let context = PlaybackHistoryContext(origin: client.origin, site: client.site, video: video, episode: episode)
+                    var resolved: Channel?
+                    for alternate in EpisodePlaylist(video.episodes).alternates(for: context) {
+                        try Task.checkCancellation()
+                        if let next = try? await client.playback(alternate) { resolved = next; episode = alternate; break }
+                    }
+                    guard let resolved else { throw firstError }
+                    channel = resolved
+                }
             }
             guard !Task.isCancelled, playing == previousPlayback, subscription?.origin == config.origin else { return }
             // A source whose details carry no poster keeps the one saved with the entry.
@@ -1815,6 +1960,29 @@ extension Store {
                                                  subtitles: folder.subtitles) } ?? channel
     }
 
+    #if !os(tvOS)
+    /// Plays a video or song opened with the app from Files, the share sheet or Finder, or picked with Play a File…
+    /// (#2755). It is kept as a local file, so it plays and resumes as a Cloud Files folder's file does.
+    func playLocalFile(_ url: URL) {
+        let name = url.lastPathComponent
+        let file = CloudFile(id: "/" + name, name: name, isFolder: false)
+        do {
+            let drive = CloudFilesDrive.local(try LocalFolders.opened(url))
+            guard drive.plays(file) else { throw CloudFilesError.unsupportedFormat(url.pathExtension) }
+            playFile(file, in: CloudFilesFolder(drive: drive, id: "/", name: (name as NSString).deletingPathExtension, files: [file]))
+        } catch {
+            Diagnostics.shared.failure("files", "open local file ext=\(url.pathExtension)", error)
+            self.error = error.localizedDescription
+        }
+    }
+
+    /// Whether a file opened with the app is one to play rather than a subscription file.
+    static func playsOpenedFile(_ url: URL) -> Bool {
+        url.isFileURL && CloudFile(id: url.path, name: url.lastPathComponent, isFolder: false).isPlayable
+            && url.pathExtension.lowercased() != "m3u8"
+    }
+    #endif
+
     /// Use an exact episode match, including its source and line. Another episode's newer history belongs to that episode.
     func cachedProgress(_ item: DownloadItem) -> DownloadWatchProgress? {
         let local = item.watchProgress?[profile.id]
@@ -1890,8 +2058,9 @@ struct PlaybackCatalog {
     let scope: String
     /// Short labels (第1集) for lines whose episode names are file names, by episode id.
     var labels: [Episode.ID: String] = [:]
-    /// Resolution and size read from file names (4K · 5.2G, #620), shown under the episodes, by episode id.
-    var details: [Episode.ID: String] = [:]
+    /// Resolution and size read from file names (4K · 5.2G, #620), or their media badges, shown under the episodes, by
+    /// episode id.
+    var details: [Episode.ID: EpisodeFileInfo.Detail] = [:]
     var playlist: EpisodePlaylist { EpisodePlaylist(video.episodes) }
 }
 

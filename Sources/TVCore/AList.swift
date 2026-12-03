@@ -1,6 +1,6 @@
 import Foundation
 
-/// An AList (or OpenList) server, a WebDAV share or an Emby or Jellyfin server in Cloud Files: where
+/// An AList (or OpenList) server, a WebDAV or SMB share or an Emby or Jellyfin server in Cloud Files: where
 /// its API lives, the folder browsing starts in, and the account and folder password it may need.
 /// Kept beside the cloud-drive accounts.
 public struct AListServer: Codable, Hashable, Identifiable, Sendable {
@@ -17,8 +17,10 @@ public struct AListServer: Codable, Hashable, Identifiable, Sendable {
     public var folderPassword: String
     /// What answers at `address`. Nil in servers saved before WebDAV shares could be added, which are all AList.
     public var kind: Kind?
-    public enum Kind: String, Codable, Sendable { case alist, webdav, emby, fnos, plex }
+    public enum Kind: String, Codable, Sendable { case alist, webdav, emby, fnos, plex, smb }
     public var isWebDAV: Bool { kind == .webdav }
+    /// An SMB share (`smb://host`): its folders are paths under the share, which is the first folder.
+    public var isSMB: Bool { kind == .smb }
     /// An Emby or Jellyfin server: its folders are libraries and items, named by their ids.
     public var isEmby: Bool { kind == .emby }
     /// A 飞牛 fnOS NAS's 飞牛影视: its folders are libraries, folders, series and seasons, named `<type>:<guid>`.
@@ -62,35 +64,33 @@ public struct AListServer: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// The saved AList servers. A file beside the cloud-drive accounts, readable only by the app: it
-/// can hold the servers' passwords.
+/// The saved AList servers (and WebDAV, SMB, Emby, fnOS and Plex ones), which can hold passwords and tokens: in the
+/// Keychain (#3782). They were a plain file beside the cloud-drive accounts (also user defaults on tvOS), which the
+/// first launch moves in.
 public enum AListServers {
-    static var fileURL: URL { CloudDriveAccounts.fileURL.deletingLastPathComponent().appendingPathComponent("alist.json") }
-    #if os(tvOS)
-    private static let defaultsKey = "alistServers"
-    #endif
+    static let vault = SecretVault(store: SecretStores.app, account: "cloud-files-servers",
+                                   legacyFile: SecretStores.isApp ? CloudDriveAccounts.folder.appendingPathComponent("alist.json") : nil,
+                                   legacyDefaults: legacyDefaults)
+    private static var legacyDefaults: (defaults: UserDefaults, key: String)? {
+        #if os(tvOS)
+        SecretStores.isApp ? (.standard, "alistServers") : nil
+        #else
+        nil
+        #endif
+    }
 
     public static func load() -> [AListServer] {
-        if let data = try? Data(contentsOf: fileURL) { return (try? JSONDecoder().decode([AListServer].self, from: data)) ?? [] }
-        #if os(tvOS)
-        // tvOS may purge Caches; the copy in user defaults brings the list back.
-        if let data = UserDefaults.standard.data(forKey: defaultsKey), let servers = try? JSONDecoder().decode([AListServer].self, from: data) {
-            try? save(servers)
-            return servers
+        do {
+            guard let data = try vault.read() else { return [] }
+            return (try? JSONDecoder().decode([AListServer].self, from: data)) ?? []
+        } catch {
+            Diagnostics.shared.record(.warning, "files", "servers not read: \(error)")
+            return []
         }
-        #endif
-        return []
     }
 
     public static func save(_ servers: [AListServer]) throws {
-        let data = try JSONEncoder().encode(servers)
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        try data.write(to: fileURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-        #if os(tvOS)
-        UserDefaults.standard.set(data, forKey: defaultsKey)
-        #endif
+        try vault.write(servers.isEmpty ? nil : JSONEncoder().encode(servers))
         NotificationCenter.default.post(name: CloudFiles.drivesChanged, object: nil)
     }
 

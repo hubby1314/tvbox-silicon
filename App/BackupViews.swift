@@ -67,7 +67,11 @@ struct BackupSettingsView: View {
             }
             exportFile = nil
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in open(result) }
+        // `.data` as well as `.json`: a file whose UTI doesn't conform to public.json is greyed out by the
+        // picker, as a backup is under LiveContainer, where the UTI is unclear (#3608). The content is still
+        // validated on open — `BackupDocument.decode` rejects anything that isn't a backup. The picker hands over a
+        // copy, which LiveContainer needs too (see `copyingFileImporter`).
+        .copyingFileImporter(isPresented: $importing, allowedContentTypes: [.json, .data]) { result in open(result) }
         .task { if QABackup.action == "export" { export() } }
         #endif
     }
@@ -132,9 +136,9 @@ struct BackupSettingsView: View {
         }
     }
 
-    private func open(_ result: Result<URL, Error>) {
+    private func open(_ result: Result<[URL], Error>) {
         fileMessage = nil
-        guard case .success(let url) = result else { return }
+        guard case .success(let urls) = result, let url = urls.first else { return }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -495,7 +499,9 @@ struct SubscriptionListExportView: View {
                         BackupActionLabel(symbol: "doc.on.doc", tint: .blue, title: L10n.text("Copy"), value: copied ? L10n.text("Copied") : nil)
                     }
                     .formRowButton().tint(.primary)
-                    ShareLink(item: text) {
+                    // A preview of its own: given bare addresses, the share sheet fetched them to show the first one,
+                    // and a slow or unreachable host left it on Loading (#3666).
+                    ShareLink(item: text, preview: SharePreview(L10n.text("Export Subscriptions"))) {
                         BackupActionLabel(symbol: "square.and.arrow.up", tint: .green, title: L10n.text("Share…"))
                     }
                     .tint(.primary)

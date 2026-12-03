@@ -21,7 +21,73 @@ struct DoubanSubjectEditor: View {
     @State private var match: DoubanRating.Match?
     @State private var failed = false
 
+    @FocusState private var fieldFocused: Bool
+
     var body: some View {
+        content
+            .onAppear { input = current ?? ""; fieldFocused = input.isEmpty }
+            .task(id: lookupID) {
+                guard let id = lookupID else { return }
+                let result = try? await DoubanRating.subject(id)
+                guard !Task.isCancelled else { return }
+                match = result.flatMap { accepts($0) ? $0 : nil }
+                failed = match == nil
+                lookupID = nil
+            }
+    }
+
+    private var canSearch: Bool { DoubanRating.subjectID(input) != nil && lookupID == nil }
+    private func search() { if canSearch { lookupID = DoubanRating.subjectID(input) } }
+
+    #if os(iOS)
+    /// A form sheet like the app's other editors: the bare dialog the Mac uses filled a whole iPhone sheet with an
+    /// unboxed field and text-only buttons (12-02).
+    private var content: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(L10n.text("Douban link or ID"), text: $input)
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .submitLabel(.search).onSubmit(search)
+                        .focused($fieldFocused)
+                        .onChange(of: input) { _, _ in match = nil; failed = false; lookupID = nil }
+                } footer: {
+                    Text(L10n.text("Paste the link to the title's Douban page, or the number in it."))
+                }
+                if lookupID != nil {
+                    Section { HStack(spacing: 10) { ProgressView(); Text(L10n.text("Searching…")).foregroundStyle(.secondary) } }
+                } else if let match {
+                    Section {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(match.title).font(.headline)
+                            if let score = match.score { Text(score.caption).font(.subheadline).foregroundStyle(.secondary) }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } else if failed {
+                    Section {
+                        Label(L10n.text("Could not find a matching Douban title."), systemImage: "exclamationmark.magnifyingglass")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle(L10n.text("Match Douban Title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if let match {
+                        Button(L10n.text("Save")) { save(match); dismiss() }
+                    } else {
+                        Button(L10n.text("Search"), action: search).disabled(!canSearch)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+    #else
+    private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(L10n.text("Match Douban Title")).font(.headline)
             TextField(L10n.text("Douban link or ID"), text: $input)
@@ -37,24 +103,15 @@ struct DoubanSubjectEditor: View {
                 if let match {
                     Button(L10n.text("Save")) { save(match); dismiss() }
                 } else {
-                    Button(L10n.text("Search")) { lookupID = DoubanRating.subjectID(input) }
-                        .disabled(DoubanRating.subjectID(input) == nil || lookupID != nil)
+                    Button(L10n.text("Search"), action: search).disabled(!canSearch)
                     if lookupID != nil { ProgressView() }
                 }
             }
         }
         .padding(24)
         .frame(idealWidth: 440)
-        .onAppear { input = current ?? "" }
-        .task(id: lookupID) {
-            guard let id = lookupID else { return }
-            let result = try? await DoubanRating.subject(id)
-            guard !Task.isCancelled else { return }
-            match = result.flatMap { accepts($0) ? $0 : nil }
-            failed = match == nil
-            lookupID = nil
-        }
     }
+    #endif
 }
 
 struct CatalogRatingTitle: Hashable, Sendable {
@@ -726,6 +783,8 @@ struct TMDBInfoGrid: View {
 struct TMDBFooter: View {
     let lookup: TMDBLookup
     let title: String
+    /// Opens the Douban matcher, beside TMDB's own (#3619); nil where the page doesn't offer it.
+    var matchDouban: (() -> Void)? = nil
     @State private var choosing = false
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -739,6 +798,13 @@ struct TMDBFooter: View {
                     #else
                     .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     #endif
+            }
+            if let matchDouban {
+                // Its own line: beside the two above it, a phone cut one of them short.
+                Button(L10n.text("Match Douban Title"), action: matchDouban)
+                    .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .accessibilityIdentifier("detail.douban.footerMatch")
             }
             Text(L10n.text("This product uses the TMDB API but is not endorsed or certified by TMDB."))
                 .font(.caption2).foregroundStyle(.tertiary)
@@ -1078,20 +1144,14 @@ struct EpisodeNumberArt: View {
 
 /// An episode's file under its name, 4K · 5.2G (#620): small and dimmed, in the name's colour (the accent's text on the
 /// episode playing).
-struct EpisodeFileDetail: View {
-    let text: String
-    var body: some View {
-        Text(text).font(.caption2).monospacedDigit().lineLimit(1).opacity(0.6)
-    }
-}
-
 /// An episode with TMDB's still: the picture, TMDB's title for it and the source's name. An episode without a still
 /// keeps the tile's shape, with its number over the show's backdrop, or alone when there is none.
 struct TMDBEpisodeTile: View {
     let name: String
     let info: TMDBMatch.EpisodeInfo?
-    /// The file's resolution and size (4K · 5.2G), after the source's name on the second line.
-    var detail: String? = nil
+    /// The file's resolution and size (4K · 5.2G), after the source's name on the second line; its media badges, when
+    /// on, sit on the picture instead and the line keeps the size.
+    var detail: EpisodeFileInfo.Detail? = nil
     var current = false
     var loading = false
     /// nil fills the grid cell.
@@ -1122,11 +1182,24 @@ struct TMDBEpisodeTile: View {
                     }
                 }
                 .coverOverlay(animated: true) { if loading { ProgressView().padding(8).background(.black.opacity(0.45), in: Circle()) } }
-                .coverOverlay(alignment: .bottomTrailing) {
-                    if let runtime = info?.runtime, runtime > 0 {
-                        Text(L10n.text("%lld min", Int(runtime))).font(.caption2.weight(.semibold)).monospacedDigit()
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(.black.opacity(0.55), in: Capsule()).foregroundStyle(.white).padding(6)
+                // The badges bottom left, clear of the favorite's heart and the cache's mark at the top; the length
+                // bottom right. One row, so badges that would run into the length give way (`MediaBadgeRow`).
+                .coverOverlay(alignment: .bottom) {
+                    let badges = detail?.badges ?? []
+                    let runtime = info?.runtime ?? 0
+                    if !badges.isEmpty || runtime > 0 {
+                        HStack(alignment: .bottom, spacing: 6) {
+                            // Ahead of the spacer, which would otherwise take half the free width from the badges.
+                            MediaBadgeRow(badges: badges, size: MediaBadgeMetrics.poster, onPicture: true, limit: 3).layoutPriority(1)
+                            Spacer(minLength: 0)
+                            if runtime > 0 {
+                                Text(L10n.text("%lld min", Int(runtime))).font(.caption2.weight(.semibold)).monospacedDigit()
+                                    .lineLimit(1).fixedSize()
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(.black.opacity(0.55), in: Capsule()).foregroundStyle(.white)
+                            }
+                        }
+                        .padding(6)
                     }
                 }
                 .posterClip(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1152,7 +1225,8 @@ struct TMDBEpisodeTile: View {
                 // Always a second line, so tiles in a row stay one height.
                 // The source's name first: with a still there is no number on the picture, and a long detail
                 // ("4K · 5.2G") mustn't push it off the line.
-                let caption = [resourceName, detail].compactMap { $0 }
+                let file = detail.flatMap { $0.badges.isEmpty ? $0.text : $0.size }
+                let caption = [resourceName, file].compactMap { $0 }
                 Text(caption.isEmpty ? " " : caption.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).cardCaption()
                 if showsOverview, let overview = info?.overview, !overview.isEmpty {

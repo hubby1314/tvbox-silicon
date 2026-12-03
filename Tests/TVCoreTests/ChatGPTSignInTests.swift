@@ -50,6 +50,8 @@ private struct FakeAuth: Sendable {
     var revoked: [String: String] = [:]
     var refreshError: String?
     var exchange: [String: String] = [:]
+    /// Codes refused with invalid_grant before one is accepted.
+    var refuseCodes = 0
 }
 
 private func formFields(_ data: Data) -> [String: String] {
@@ -78,6 +80,10 @@ private func fakeAuthServer(_ host: String, _ auth: AgentLocked<FakeAuth>, grant
             return auth.update { state -> AgentStubProtocol.Answer in
                 if fields["grant_type"] == "authorization_code" {
                     state.exchange = fields
+                    if state.refuseCodes > 0 {
+                        state.refuseCodes -= 1
+                        return .init(status: 400, text: #"{"error":"invalid_grant"}"#)
+                    }
                     guard fields["code"] == "code-1", fields["client_id"] == "oaiapp_test",
                           ChatGPTSignIn.challenge(fields["code_verifier"] ?? "") == state.challenge else {
                         return .init(status: 400, text: #"{"error":"invalid_grant"}"#)
@@ -288,14 +294,54 @@ private func callbackQuery(_ components: URLComponents) -> [URLQueryItem] {
         #expect(signIn.clientID == "oaiapp_test" && signIn.status == .signedIn(email: "viewer@example.com"))
     }
 
-    @Test func cancelStopsTheWait() async throws {
+    /// OpenAI refused the first registration's code at once (#3756): the page is shown once more with the issued id
+    /// and that code signs in. A second refusal ends the sign-in, with the registration kept.
+    @Test func refusedCodeRetriesOnce() async throws {
+        let host = "auth-refused.agent.test"
+        let auth = AgentLocked(FakeAuth(refuseCodes: 1))
+        fakeAuthServer(host, auth)
+        let signIn = make(host, ports: [18515, 18516])
+        let pages = AgentLocked<[URL]>([])
+        let open = browser(auth, query: callbackQuery)
+        try await signIn.signIn { url in pages.update { $0.append(url) }; open(url) }
+        #expect(signIn.status == .signedIn(email: "viewer@example.com"))
+        let shown = pages.get()
+        #expect(shown.count == 2)
+        #expect(shown.first?.absoluteString.contains("client_id=dynamic_agent_client") == true)
+        #expect(shown.last?.absoluteString.contains("client_id=oaiapp_test") == true)
+
+        let refused = make(host, ports: [18525, 18526])
+        auth.update { $0.refuseCodes = 2 }
+        do { try await refused.signIn(open: browser(auth, query: callbackQuery)); Issue.record("refused passed") }
+        catch let failure as AgentFailure { #expect(failure.code == "invalid_grant") }
+        #expect(refused.clientID == "oaiapp_test" && refused.status == .signedOut)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func cancelStopsTheWait() async throws {
         let host = "auth-cancel.agent.test"
         let auth = AgentLocked(FakeAuth())
         fakeAuthServer(host, auth)
         let signIn = make(host, ports: [18495, 18496])
         let task = Task { try await signIn.signIn { _ in } }
-        for _ in 0..<200 where !signIn.isSigningIn { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where !signIn.isSigningIn { try await Task.sleep(for: .milliseconds(10)) }
         try await Task.sleep(for: .milliseconds(200))
+        // Most often it waits for the browser by now; on a busy Mac it may still be starting, and the cancel holds then
+        // too (before, it was lost and the test hung for good).
+        signIn.cancelSignIn()
+        do { try await task.value; Issue.record("cancel passed") }
+        catch let failure as AgentFailure { #expect(failure.kind == .cancelled) }
+        #expect(!signIn.isSigningIn)
+    }
+
+    /// A cancel while the sign-in is still starting (OpenAI's configuration loading, no listener yet) holds too: it
+    /// used to be lost, and the sign-in then opened the browser and waited for an answer for good.
+    @Test(.timeLimit(.minutes(1))) func cancelWhileStartingStopsTheSignIn() async throws {
+        let host = "auth-cancel-early.agent.test"
+        let auth = AgentLocked(FakeAuth())
+        fakeAuthServer(host, auth)
+        let signIn = make(host, ports: [18497, 18498])
+        let task = Task { try await signIn.signIn { _ in } }
+        for _ in 0..<3000 where !signIn.isSigningIn { try await Task.sleep(for: .milliseconds(1)) }
         signIn.cancelSignIn()
         do { try await task.value; Issue.record("cancel passed") }
         catch let failure as AgentFailure { #expect(failure.kind == .cancelled) }

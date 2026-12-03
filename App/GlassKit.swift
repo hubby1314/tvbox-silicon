@@ -213,6 +213,17 @@ extension View {
     }
     #endif
 
+    /// Before iOS 26 the tab bar is a band of the system's grey chrome material, which clashed with the theme's canvas
+    /// under it (#3863); iOS 26's glass floats over the page instead. Here it takes the canvas's own colour.
+    /// The tab bar reads this from the page on top of a tab's stack, so every stack's root and pushed pages get it.
+    @ViewBuilder func blendingTabBar() -> some View {
+        #if os(iOS)
+        if #available(iOS 26, *) { self } else { toolbarBackground(Backdrop.foot, for: .tabBar) }
+        #else
+        self
+        #endif
+    }
+
     // iOS 17 and tvOS 17 stand-ins for iOS 18 and tvOS 18 APIs. macOS 15 always takes the first branch.
 
     /// Calls `action` when someone starts scrolling by hand. Before iOS 18 there is no scroll phase,
@@ -562,6 +573,10 @@ enum Layout {
     static var posterColumns: [GridItem] {
         [GridItem(.adaptive(minimum: posterMin), spacing: gridSpacing, alignment: .top)]
     }
+    /// A grid of covers of this shape (width over height): posters, or for wide covers fewer, wider cards (#3622).
+    static func coverColumns(_ ratio: Double) -> [GridItem] {
+        ratio > 1 ? [GridItem(.adaptive(minimum: tileMin), spacing: gridSpacing, alignment: .top)] : posterColumns
+    }
     #if os(tvOS)
     static let maxWidth: CGFloat = 1800
     static let settingsWidth: CGFloat = 1200
@@ -574,6 +589,13 @@ enum Layout {
 /// Shared opaque surfaces keep content and controls legible in both appearances.
 struct Backdrop: View {
     @Environment(\.colorScheme) private var scheme
+    /// The canvas along the foot of the screen, where the tab bar sits: a one-colour theme's canvas, the end of a mixed
+    /// theme's gradient.
+    static var foot: Color {
+        let palette = ColorThemes.shared.current.palette
+        guard let regions = palette.regions, let light = regions.canvasLight.last, let dark = regions.canvasDark.last else { return palette.canvas }
+        return Color(light: light, dark: dark)
+    }
     var body: some View {
         // Flat canvas in the colour theme (Classic: navy / cool white); artwork supplies the rest of the colour.
         ThemeCanvas(palette: ColorThemes.shared.current.palette, dark: scheme == .dark).ignoresSafeArea()
@@ -1028,8 +1050,8 @@ struct Chip: View {
     var symbol: String? = nil
     /// A status dot after the title, such as a source's health.
     var dot: Color? = nil
-    /// A small line under the title, such as an episode's file (4K · 5.2G).
-    var subtitle: String? = nil
+    /// A small line under the title: an episode's file (4K · 5.2G, or its media badges).
+    var subtitle: EpisodeFileInfo.Detail? = nil
     /// Finished, such as a comic chapter read to the end: a small checkmark, and a dimmed title unless selected.
     var read = false
     let action: () -> Void
@@ -1041,7 +1063,7 @@ struct Chip: View {
                 if read { Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)) }
                 if let symbol { Image(systemName: symbol).imageScale(.medium) }
                 if let subtitle {
-                    VStack(spacing: 0) { Text(title).lineLimit(1); EpisodeFileDetail(text: subtitle) }
+                    VStack(spacing: 0) { Text(title).lineLimit(1); EpisodeFileDetail(detail: subtitle) }
                 } else {
                     Text(title).lineLimit(1).opacity(read && !selected ? 0.6 : 1)
                 }
@@ -1053,6 +1075,35 @@ struct Chip: View {
         #else
         button.buttonStyle(FilterChipStyle(selected: selected))
         #endif
+    }
+}
+
+/// A page's past searches (`SearchHistory`), one tap each, under "Recent Searches" with Clear: Music's (#1362), a
+/// source's page (#3854) and Live TV (#3864). Nothing shows without any.
+struct RecentSearches: View {
+    let history: [String]
+    let clear: () -> Void
+    let pick: (String) -> Void
+    var body: some View {
+        if !history.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(L10n.text("Recent Searches")).font(.headline)
+                    Spacer()
+                    Button(L10n.text("Clear"), action: clear)
+                        .buttonStyle(.plain).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                ChipRow {
+                    GlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ForEach(history.prefix(8), id: \.self) { item in Chip(title: item) { pick(item) } }
+                        }
+                    }.padding(.vertical, 4)
+                }
+            }
+            .tvFocusSection()
+            .padding(.bottom, 8)
+        }
     }
 }
 
@@ -1347,20 +1398,30 @@ struct PosterCard: View {
     let remarks: String
     /// Shown while there is no cover.
     var symbol = "film"
-    init(name: String, poster: URL?, headers: [String: String] = [:], remarks: String = "", symbol: String = "film") {
+    /// A drive file's media badges (4K, Dolby Vision): its caption is the title its name gives, without them.
+    var badges: [MediaBadge] = []
+    /// The cover's shape, width over height: a poster unless the list's covers are another shape (#3622).
+    var shape: Double = CoverShape.poster
+    /// Told the loaded cover's own shape, for a list that works out its covers' shape from them.
+    var measured: ((Double) -> Void)? = nil
+    init(name: String, poster: URL?, headers: [String: String] = [:], remarks: String = "", symbol: String = "film",
+         badges: [MediaBadge] = [], shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
         self.name = name; self.poster = poster; self.headers = headers; self.remarks = remarks; self.symbol = symbol
+        self.badges = badges; self.shape = shape; self.measured = measured
     }
-    init(video: Video) {
+    init(video: Video, shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
         name = video.name; poster = video.poster; headers = video.posterHeaders; remarks = video.remarks
+        self.shape = shape; self.measured = measured
     }
-    init(recommendation: Recommendation) {
+    init(recommendation: Recommendation, shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
         name = recommendation.name; poster = recommendation.poster?.url
         headers = recommendation.poster?.headers ?? [:]; remarks = recommendation.remarks
+        self.shape = shape; self.measured = measured
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay { PosterImage(url: poster, headers: headers, symbol: symbol) }
+            Color.clear.aspectRatio(shape, contentMode: .fit)
+                .overlay { PosterImage(url: poster, headers: headers, symbol: symbol, aspect: measuredAspect) }
                 .posterClip(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .coverOverlay(alignment: .bottomLeading) {
                     if !remarks.isEmpty {
@@ -1371,12 +1432,19 @@ struct PosterCard: View {
                             .glassSurface(.regular.tint(.black.opacity(0.45)), in: Capsule()).padding(8)
                     }
                 }
+                // Two at most, the resolution and the range, as posters' quality corners do (Kometa, Emby's overlays).
+                .coverOverlay(alignment: .topLeading) {
+                    if !badges.isEmpty { MediaBadgeRow(badges: badges, size: MediaBadgeMetrics.poster, onPicture: true, limit: 2).padding(8) }
+                }
             // One line, so a title that wrapped would not make its card taller than the rest of the row — but cut in
             // the middle, not at the tail: the season number usually sits at the end of the title, and a tail cut
             // hid exactly that (#3244). This changes a deliberate one-line choice, but only where the cut falls.
             Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                 .lineLimit(1).truncationMode(.middle).cardCaption()
         }
+    }
+    private var measuredAspect: Binding<CGFloat?>? {
+        measured.map { tell in Binding(get: { nil }, set: { if let aspect = $0 { tell(Double(aspect)) } }) }
     }
 }
 
@@ -1867,6 +1935,23 @@ extension View {
         }
         #endif
     }
+
+    #if os(macOS)
+    /// A section page showing its search results in place (Live TV, Music, Global Search): there is no page under them for
+    /// the window's back button, and only the field's × led back to where the search started (#3690). While `active`, a
+    /// Back button in the toolbar's leading place runs `back`, which clears the search.
+    func searchBackButton(_ active: Bool, back: @escaping () -> Void) -> some View {
+        toolbar {
+            if active {
+                ToolbarItem(placement: .navigation) {
+                    Button(action: back) { Label(L10n.text("Back"), systemImage: "chevron.left") }
+                        .help(L10n.text("Back"))
+                        .accessibilityIdentifier("search.clear.back")
+                }
+            }
+        }
+    }
+    #endif
 
     /// Return in the page's search field: `onSubmit(of: .search)`, and on the Mac `PageSearchField`'s Return.
     func onSearchSubmit(_ action: @escaping () -> Void) -> some View {

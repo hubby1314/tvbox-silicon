@@ -210,6 +210,17 @@ struct SettingsPage<Content: View>: View {
                         withAnimation(.easeOut(duration: 0.55)) { highlight = nil }
                     }
                 }
+                #if DEBUG
+                // `-qaScrollTo <anchor>` opens a pushed page at that row for screenshots, as on Settings itself
+                // (`settings.search playback.doubleTap`, say).
+                .task {
+                    guard let target = UserDefaults.standard.string(forKey: "qaScrollTo") else { return }
+                    for _ in 0..<2 {
+                        try? await Task.sleep(for: .seconds(1))
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+                #endif
         }
         #endif
     }
@@ -876,6 +887,11 @@ struct FormSettingsView: View {
     @AppStorage(TMDBMatch.key) private var looksUpTMDB = true
     // The Mac picks it here (the iOS picker lives on the Appearance & Tab Bar page now).
     @AppStorage("app.appearance") private var appearance = "system"
+    @AppStorage(MediaBadgeSetting.key) private var showsMediaBadges = true
+    #if os(tvOS)
+    @AppStorage(TVBack.staysInAppKey) private var backStaysInApp = false
+    @AppStorage(TVBack.twiceToStopKey) private var backTwiceToStop = false
+    #endif
     @AppStorage(CloudSync.enabledKey) private var syncsWithICloud = true
     @AppStorage(AgentSettings.enabledKey) private var assistantOn = false
     private var openSection = SectionOpener()
@@ -888,11 +904,12 @@ struct FormSettingsView: View {
     @AppStorage(PlayOnController.key) private var receivesPlayOn = true
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
     @AppStorage(MacPlayerWindowSize.key) private var playerWindowSize = MacPlayerWindowSize.keep.rawValue
+    @AppStorage(QualityDefault.key) private var qualityDefault = QualityDefault.standard.rawValue
     @State private var startSpeed = PlaybackSpeed.load()
     @State private var skipsIntros = false
     @AppStorage(PlaybackSkipLookup.enabledKey) private var looksUpSkipTimes = false
     /// The language picked here, "" for the system's.
-    @State private var language = MacLanguage.launched
+    @State private var language = AppLanguage.launched
     #endif
     #if os(iOS)
     /// Whether Trakt has a sign-in, for its tile; read again whenever Settings shows.
@@ -1085,6 +1102,12 @@ struct FormSettingsView: View {
                 }
                 .accessibilityIdentifier("settings.appearance")
                 .settingsAnchor(.appearance)
+                Toggle(isOn: $showsMediaBadges) {
+                    FormLabel(symbol: "4k.tv.fill", tint: .orange, title: L10n.text("Media Badges"), subtitle: MediaBadgeSetting.note)
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.mediaBadges")
+                .settingsAnchor(.mediaBadges)
                 Picker(selection: Binding(get: { store.launchSection ?? .home }, set: { store.launchSection = $0 })) {
                     ForEach(AppSection.launchChoices.filter { !store.hiddenSections.contains($0) }) { Text($0.title).tag($0) }
                 } label: {
@@ -1092,6 +1115,23 @@ struct FormSettingsView: View {
                 }
                 .accessibilityIdentifier("settings.launchPage")
                 .settingsAnchor(.launchPage)
+                #if os(tvOS)
+                Toggle(isOn: $backStaysInApp) {
+                    FormLabel(symbol: "arrow.uturn.backward", tint: .gray, title: L10n.text("Back Stays in the App"),
+                              subtitle: L10n.text("Back on the sidebar goes to the launch page instead of leaving. Press the TV button to leave."))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.backStaysInApp")
+                .settingsAnchor(.backStaysInApp)
+                // A Back meant to hide the transport bar, pressed once too often, stopped the video (#1907, #2456).
+                Toggle(isOn: $backTwiceToStop) {
+                    FormLabel(symbol: "stop.circle", tint: .gray, title: L10n.text("Press Back Twice to Stop"),
+                              subtitle: L10n.text("While a video plays, the first Back says a second one stops it."))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.backTwiceToStop")
+                .settingsAnchor(.backStaysInApp)
+                #endif
                 // iPhone and iPad list the app's language in the Settings app; on the Mac it is hidden deep in System
                 // Settings, so it is picked here.
                 languagePickerRows
@@ -1137,11 +1177,19 @@ struct FormSettingsView: View {
                     ForEach(PlaybackSpeed.speeds, id: \.self) { Text(PlaybackSpeed.speedLabel($0)).tag($0) }
                 } label: {
                     FormLabel(symbol: "speedometer", tint: .orange, title: L10n.text("Start Speed"),
-                              subtitle: L10n.text("Each new title starts at this speed. A speed you pick in the player stays for that title's next episodes."))
+                              subtitle: L10n.text("Each new title starts at this speed. A speed you pick in the player is remembered for that title and its episodes."))
                 }
                 .onAppear { startSpeed = PlaybackSpeed.load() }
                 .accessibilityIdentifier("settings.playbackSpeed")
                 .settingsAnchor(.startSpeed)
+                // What plays when a source offers several qualities, instead of asking on every new source (#2609, #1708).
+                Picker(selection: Binding(get: { QualityDefault(rawValue: qualityDefault) ?? .standard }, set: { qualityDefault = $0.rawValue })) {
+                    ForEach(QualityDefault.allCases, id: \.self) { Text($0.title).tag($0) }
+                } label: {
+                    FormLabel(symbol: "sparkles.tv", tint: .purple, title: L10n.text("Default Quality"), subtitle: QualityDefault.note)
+                }
+                .accessibilityIdentifier("settings.qualityDefault")
+                .settingsAnchor(.videoQuality)
                 Picker(selection: Binding(get: { MacPlayerWindowSize(rawValue: playerWindowSize) ?? .keep },
                                           set: { playerWindowSize = $0.rawValue })) {
                     ForEach(MacPlayerWindowSize.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -1169,6 +1217,8 @@ struct FormSettingsView: View {
                     .settingsAnchor(.subtitleStyle)
                 FormLink(symbol: "text.magnifyingglass", tint: .orange, title: L10n.text("Subtitle Sources")) { SubtitleSourcesView() }
                     .settingsAnchor(.subtitleSources)
+                SubtitleTranslationEnginePicker()
+                    .settingsAnchor(.translationEngine)
                 FormLink(symbol: "play.fill", tint: Brand.indigo, title: L10n.text("Play a URL")) { PlayURLView() }
                     .settingsAnchor(.playURL)
             } header: {
@@ -1182,6 +1232,7 @@ struct FormSettingsView: View {
                         }
                         .settingsSwitch()
                         .settingsAnchor(.sharperPicture)
+                        if upscalesVideo { VideoUpscalerPicker() }
                     }
                     if VideoEnhancement.canSmooth {
                         Toggle(isOn: $smoothsVideo) {
@@ -1196,6 +1247,7 @@ struct FormSettingsView: View {
                         }
                         .settingsSwitch()
                         .settingsAnchor(.sdrToHDR)
+                        if convertsToHDR { HDRStrengthPicker(note: VideoEnhancement.hdrStrengthNote) }
                     }
                 } header: {
                     Text(L10n.text("Picture"))
@@ -1577,14 +1629,20 @@ private enum SettingsSearchTarget: Hashable, Sendable {
     case iCloudSync
     case trakt
     case watchNow
+    /// New Episode Alerts, on the Watch Now page (#3875).
+    case followAlerts
     case assistant
+    /// Translate with Assistant lives in the player's Subtitles menu; a search for it leads to the Assistant (#3875).
+    case subtitleTranslation
     case appIcon
     case colorTheme
     case appearance
+    case mediaBadges
     case playback
     case playURL
     case editTabBar
     case launchPage
+    case backStaysInApp
     case tabBarLabels
     case collapseTabBar
     case language
@@ -1594,10 +1652,12 @@ private enum SettingsSearchTarget: Hashable, Sendable {
     case playOn
     case showVideoInfo
     case startSpeed
+    case videoQuality
     case playerWindowSize
     case skipIntroOutro
     case subtitleStyle
     case subtitleSources
+    case translationEngine
     case sharperPicture
     case smoothMotion
     case sdrToHDR
@@ -1628,6 +1688,10 @@ private enum SettingsSearchTarget: Hashable, Sendable {
         #if os(iOS)
         // One row of two tiles on iPhone and iPad.
         case .telegram: return Self.feedback.anchor
+        #else
+        // Rows of pages the Mac's search can't open: their page's row instead.
+        case .followAlerts: return Self.watchNow.anchor
+        case .subtitleTranslation: return Self.assistant.anchor
         #endif
         case .playbackRow(let key): return "settings.search playback." + key
         default: return "settings.search \(self)"
@@ -1641,11 +1705,15 @@ private enum SettingsSearchTarget: Hashable, Sendable {
 private enum SettingsSubpage {
     case playback
     case appearanceTabs
+    case watchNow
+    case assistant
 
-    @ViewBuilder var page: some View {
+    @MainActor @ViewBuilder var page: some View {
         switch self {
         case .playback: PlaybackSettingsView()
         case .appearanceTabs: AppearanceSettingsView()
+        case .watchNow: WatchNowSettingsView()
+        case .assistant: AssistantSettingsView()
         }
     }
 }
@@ -1655,7 +1723,9 @@ private extension SettingsSearchTarget {
     var subpage: SettingsSubpage? {
         if case .playbackRow = self { return .playback }
         switch self {
-        case .appIcon, .colorTheme, .appearance, .launchPage, .editTabBar, .tabBarLabels, .collapseTabBar: return .appearanceTabs
+        case .appIcon, .colorTheme, .appearance, .language, .mediaBadges, .launchPage, .editTabBar, .tabBarLabels, .collapseTabBar: return .appearanceTabs
+        case .followAlerts: return .watchNow
+        case .subtitleTranslation: return .assistant
         default: return nil
         }
     }
@@ -1679,9 +1749,9 @@ enum SettingsRowAnchor {
     static func named(_ name: String) -> String? {
         let targets: [SettingsSearchTarget] = [
             .account, .feedback, .telegram, .sources, .profiles, .backup,
-            .iCloudSync, .trakt, .watchNow, .appIcon, .colorTheme, .appearance, .playback, .playURL, .editTabBar, .launchPage,
+            .iCloudSync, .trakt, .watchNow, .appIcon, .colorTheme, .appearance, .mediaBadges, .playback, .playURL, .editTabBar, .launchPage, .backStaysInApp,
             .tabBarLabels, .collapseTabBar, .language, .showDanmaku, .danmakuSettings, .bilibiliCast, .playOn,
-            .showVideoInfo, .startSpeed, .playerWindowSize, .skipIntroOutro, .subtitleStyle, .subtitleSources, .sharperPicture,
+            .showVideoInfo, .startSpeed, .videoQuality, .playerWindowSize, .skipIntroOutro, .subtitleStyle, .subtitleSources, .translationEngine, .sharperPicture,
             .smoothMotion, .sdrToHDR, .localCache, .jarRuntime, .diagnostics, .privacy, .errorReports, .tmdbLookup,
             .softwareUpdate, .autoInstallUpdates, .releaseNotes, .licenses,
         ]
@@ -1792,18 +1862,18 @@ private extension FormSettingsView {
     @ViewBuilder var languagePickerRows: some View {
         Picker(selection: $language) {
             Text(L10n.text("System Language")).tag("")
-            ForEach(MacLanguage.choices, id: \.code) { Text($0.name).tag($0.code) }
+            ForEach(AppLanguage.choices, id: \.code) { Text($0.name).tag($0.code) }
         } label: {
             FormLabel(symbol: "globe", tint: .blue, title: L10n.text("Language"))
         }
-        .onChange(of: language) { _, code in MacLanguage.choose(code) }
+        .onChange(of: language) { _, code in AppLanguage.choose(code) }
         .accessibilityIdentifier("settings.language")
         .settingsAnchor(.language)
-        if language != MacLanguage.launched {
+        if language != AppLanguage.launched {
             HStack {
                 Text(L10n.text("Restart Yingxia to use the new language.")).foregroundStyle(.secondary)
                 Spacer(minLength: 8)
-                Button(L10n.text("Restart Now")) { MacLanguage.relaunch() }
+                Button(L10n.text("Restart Now")) { AppLanguage.relaunch() }
             }
         }
     }
@@ -1962,6 +2032,14 @@ private extension FormSettingsView {
             keywords: ["home", "watch now", "recommendations", "首页", "推荐", "立即观看"])
         add(.assistant, title: L10n.text("Assistant"), section: secGeneral, subtitle: L10n.text(assistantOn ? "On" : "Off"),
             keywords: ["assistant", "ai", "chatgpt", "openai", "gpt", "chat", "api key", "model", "助手", "智能", "人工智能", "聊天", "助理", "アシスタント"])
+        #if !os(tvOS)
+        // Two features What's New sent people to Settings for (#3875): the alerts' switch, and the Assistant that
+        // subtitle translation needs (the switch itself is in the player's Subtitles menu).
+        add(.followAlerts, title: L10n.text("New Episode Alerts"), section: L10n.text("Watch Now"),
+            keywords: ["new episode", "alert", "notification", "follow", "calendar", "新集", "提醒", "通知", "追剧", "关注", "更新", "新集提醒"])
+        add(.subtitleTranslation, title: L10n.text("Translate with Assistant"), section: L10n.text("Assistant"),
+            keywords: ["translate", "translation", "subtitle", "subtitles", "caption", "翻译", "字幕", "边看边翻译", "翻译字幕", "翻訳", "字幕翻訳", "번역", "자막"])
+        #endif
         if AppIcons.isAvailable {
             add(.appIcon, title: L10n.text("App Icon"), section: secGeneral, subtitle: AppIcons.shared.title,
                 keywords: ["icon", "logo", "图标"])
@@ -1970,6 +2048,8 @@ private extension FormSettingsView {
             keywords: ["color", "theme", "appearance", "dark", "主题", "配色", "外观"])
         add(.appearance, title: L10n.text("Appearance"), section: secGeneral,
             keywords: ["appearance", "light", "dark", "mode", "外观", "深色", "浅色", "夜间"])
+        add(.mediaBadges, title: L10n.text("Media Badges"), section: secGeneral,
+            keywords: ["badge", "badges", "4k", "hdr", "dolby", "atmos", "徽章", "媒体徽章", "杜比", "バッジ", "배지"])
 
         #if os(iOS)
         add(.playback, title: L10n.text("Playback"), section: secPlayback,
@@ -1983,12 +2063,14 @@ private extension FormSettingsView {
             keywords: ["hold", "speed", "长按", "倍速"])
         add(.playbackRow("skipInterval"), title: L10n.text("Skip Interval"), section: secPlayback,
             keywords: ["skip", "interval", "sec", "跳过", "秒"])
-        add(.playbackRow("doubleTap"), title: L10n.text("Double-Tap to Skip"), section: secPlayback,
-            keywords: ["double", "tap", "skip", "双击", "跳过"])
+        add(.playbackRow("doubleTap"), title: L10n.text("Double-Tap"), section: secPlayback,
+            keywords: ["double", "tap", "skip", "seek", "full screen", "双击", "跳过", "快进", "全屏"])
         add(.playbackRow("brightness"), title: L10n.text("Brightness and Volume"), section: secPlayback,
             keywords: ["brightness", "volume", "亮度", "音量"])
         add(.playbackRow("startSpeed"), title: L10n.text("Start Speed"), section: secPlayback,
             keywords: ["start", "speed", "默认", "倍速"])
+        add(.playbackRow("videoQuality"), title: L10n.text("Default Quality"), section: secPlayback,
+            keywords: ["quality", "resolution", "original", "proxy", "清晰度", "画质", "原画", "代理"])
         add(.playbackRow("autoPlay"), title: L10n.text("Play Automatically"), section: secPlayback,
             keywords: ["auto", "play", "next", "自动", "播放", "下一集"])
         add(.playbackRow("fullScreen"), title: L10n.text("Start in Full Screen"), section: secPlayback,
@@ -1997,12 +2079,20 @@ private extension FormSettingsView {
             keywords: ["lock", "button", "side", "锁定", "按钮"])
         add(.playbackRow("pip"), title: L10n.text("Picture in Picture"), section: secPlayback,
             keywords: ["pip", "picture", "画中画", "小窗"])
+        add(.playbackRow("backgroundSound"), title: L10n.text("Play Sound in Background"), section: secPlayback,
+            keywords: ["background", "audio", "sound", "后台", "音频", "声音"])
+        add(.playbackRow("buttonAirPlay"), title: L10n.text("Player Buttons"), section: secPlayback,
+            keywords: ["buttons", "airplay", "picture size", "rotate", "screenshot", "save frame", "按钮", "投屏", "画面尺寸", "旋转", "截图"])
         add(.playbackRow("keepControls"), title: L10n.text("Keep Controls Visible"), section: secPlayback,
             keywords: ["controls", "visible", "控制", "常显"])
         add(.playbackRow("subtitleStyle"), title: L10n.text("Subtitle Style"), section: secPlayback,
             keywords: ["subtitle", "style", "font", "字幕", "样式"])
         add(.playbackRow("subtitleSources"), title: L10n.text("Subtitle Sources"), section: secPlayback,
             keywords: ["subtitle", "source", "search", "字幕", "来源"])
+        if SubtitleTranslationEngine.onDeviceAvailable {
+            add(.playbackRow("translationEngine"), title: L10n.text("Translation Engine"), section: secPlayback, subtitle: SubtitleTranslationEngine.note,
+                keywords: ["translate", "translation", "on-device", "offline", "subtitle", "翻译", "本地", "离线", "字幕"])
+        }
         add(.playbackRow("videoInfo"), title: L10n.text("Show Video Info"), section: secPlayback,
             keywords: ["info", "bitrate", "fps", "视频信息", "码率", "帧率"])
         add(.playbackRow("videoTags"), title: L10n.text("Show Video Tags"), section: secPlayback,
@@ -2023,7 +2113,7 @@ private extension FormSettingsView {
             keywords: ["smooth", "fps", "补帧", "流畅"])
         if VideoEnhancement.canConvertHDR {
             add(.playbackRow("hdr"), title: L10n.text("SDR to HDR"), section: secPlayback,
-                keywords: ["hdr", "sdr", "hlg", "brightness", "高动态", "亮度"])
+                keywords: ["hdr", "sdr", "hlg", "brightness", "strength", "高动态", "亮度", "强度"])
         }
         add(.playURL, title: L10n.text("Play a URL"), section: secPlayback,
             keywords: ["url", "stream", "link", "播放链接", "串流"])
@@ -2033,6 +2123,8 @@ private extension FormSettingsView {
             keywords: ["launch", "start", "open on", "home", "tab", "启动", "打开", "首页", "默认页"])
         add(.tabBarLabels, title: L10n.text("Tab Bar Labels"), section: secGeneral,
             keywords: ["tab", "labels", "标签栏", "文字"])
+        add(.language, title: L10n.text("Language"), section: secGeneral,
+            keywords: ["language", "locale", "chinese", "english", "japanese", "korean", "语言", "語言", "中文", "英文", "繁體", "简体"])
         if #available(iOS 26, *) {
             add(.collapseTabBar, title: L10n.text("Collapse Tab Bar When Scrolling"), section: secGeneral,
                 keywords: ["tab", "collapse", "scroll", "标签栏", "收起", "滚动"])
@@ -2042,6 +2134,12 @@ private extension FormSettingsView {
             keywords: ["language", "locale", "chinese", "english", "japanese", "语言", "中文", "英文"])
         add(.launchPage, title: L10n.text("Launch Page"), section: secGeneral,
             keywords: ["launch", "start", "open on", "home", "tab", "启动", "打开", "首页", "默认页"])
+        #if os(tvOS)
+        add(.backStaysInApp, title: L10n.text("Back Stays in the App"), section: secGeneral,
+            keywords: ["back", "menu", "exit", "quit", "leave", "返回", "退出", "返回键",
+                       // The row under it, Press Back Twice to Stop, scrolls to the same place.
+                       "twice", "stop", "player", "两次", "误触", "停止播放"])
+        #endif
         #endif
 
         #if os(macOS)
@@ -2059,6 +2157,8 @@ private extension FormSettingsView {
             keywords: ["info", "fps", "bitrate", "codec", "resolution", "信息", "码率", "帧率", "分辨率"])
         add(.startSpeed, title: L10n.text("Start Speed"), section: secPlayback,
             keywords: ["speed", "playback speed", "rate", "倍速", "速度", "播放速度"])
+        add(.videoQuality, title: L10n.text("Default Quality"), section: secPlayback, subtitle: QualityDefault.note,
+            keywords: ["quality", "resolution", "original", "proxy", "清晰度", "画质", "原画", "代理"])
         add(.playerWindowSize, title: L10n.text("Default Window Size"), section: secPlayback,
             keywords: ["window", "size", "default", "resize", "窗口", "大小", "默认尺寸"])
         add(.skipIntroOutro, title: L10n.text("Automatically skip intro and outro"), section: secPlayback, subtitle: SettingsNote.introOutro,
@@ -2067,12 +2167,16 @@ private extension FormSettingsView {
             keywords: ["subtitle", "font", "size", "color", "ass", "srt", "字幕", "样式", "字体"])
         add(.subtitleSources, title: L10n.text("Subtitle Sources"), section: secPlayback,
             keywords: ["subtitle", "search", "shooter", "opensubtitles", "字幕", "刮削", "搜索"])
+        if SubtitleTranslationEngine.onDeviceAvailable {
+            add(.translationEngine, title: L10n.text("Translation Engine"), section: secPlayback, subtitle: SubtitleTranslationEngine.note,
+                keywords: ["translate", "translation", "on-device", "offline", "subtitle", "翻译", "本地", "离线", "字幕"])
+        }
         add(.playURL, title: L10n.text("Play a URL"), section: secPlayback,
             keywords: ["url", "stream", "link", "播放链接", "串流"])
 
         if VideoEnhancement.canUpscale {
             add(.sharperPicture, title: L10n.text("Sharper Picture"), section: secPicture, subtitle: upscaleNote,
-                keywords: ["upscale", "sharp", "metal", "ai", "超分", "锐化", "画质"])
+                keywords: ["upscale", "sharp", "metal", "ai", "anime4k", "waifu2x", "超分", "锐化", "画质"])
         }
         if VideoEnhancement.canSmooth {
             add(.smoothMotion, title: L10n.text("Smooth Motion (60 fps)"), section: secPicture, subtitle: smoothNote,
@@ -2080,7 +2184,7 @@ private extension FormSettingsView {
         }
         if VideoEnhancement.canConvertHDR {
             add(.sdrToHDR, title: L10n.text("SDR to HDR"), section: secPicture, subtitle: hdrNote,
-                keywords: ["hdr", "sdr", "hlg", "brightness", "highlight", "高动态", "亮度", "转换"])
+                keywords: ["hdr", "sdr", "hlg", "brightness", "highlight", "strength", "高动态", "亮度", "转换", "强度"])
         }
         #endif
 
@@ -2198,7 +2302,14 @@ struct PlaybackSettingsView: View {
     @AppStorage(DanmakuPreference.key) private var showsDanmaku = true
     @AppStorage(SpeedBoost.key) private var holdSpeed = SpeedBoost.standard
     @AppStorage(PictureLevel.key) private var slidesLevels = true
-    @AppStorage(PictureDoubleTap.key) private var doubleTapSkips = PictureDoubleTap.standard
+    @AppStorage(PictureDoubleTap.key) private var doubleTap = PictureDoubleTap.standard()
+    @AppStorage(BackgroundSound.key) private var playsSoundInBackground = false
+    @AppStorage(PlayerButtons.airPlayKey) private var showsAirPlayButton = true
+    @AppStorage(PlayerButtons.pictureSizeKey) private var showsPictureSizeButton = true
+    @AppStorage(PlayerButtons.danmakuKey) private var showsDanmakuButton = true
+    @AppStorage(PlayerButtons.subtitlesKey) private var showsSubtitlesButton = true
+    @AppStorage(PlayerButtons.rotateKey) private var showsRotateButton = true
+    @AppStorage(PlayerButtons.saveFrameKey) private var showsSaveFrameButton = false
     @AppStorage(LockButtonSide.key) private var lockSide = LockButtonSide.left.rawValue
     @AppStorage(PlaybackTags.key) private var showsTags = true
     @AppStorage(PictureInPicturePreference.key) private var allowsPictureInPicture = true
@@ -2212,6 +2323,7 @@ struct PlaybackSettingsView: View {
     @AppStorage(AdSkip.key) private var skipsAds = true
     @AppStorage(WatchPage.autoPlayKey) private var autoPlays = true
     @AppStorage(WatchPage.fullScreenKey) private var startsFullScreen = false
+    @AppStorage(QualityDefault.key) private var qualityDefault = QualityDefault.standard.rawValue
     /// The profile's switch for intros and outros, kept with its times rather than in the app's own defaults.
     @State private var skipsIntros = false
     @AppStorage(PlaybackSkipLookup.enabledKey) private var looksUpSkipTimes = false
@@ -2243,7 +2355,10 @@ struct PlaybackSettingsView: View {
             // fragments, and a long title pushed the switch's row to two lines.
             SettingsGroup(title: L10n.text("Gestures"), footer: L10n.text("Touch and hold the video to play at this speed. Slide sideways to change it, or slide down to keep it after you let go.")
                           + " " + L10n.text("Slide up or down on the left of the video to change the brightness, or on the right to change the volume.")
-                          + " " + L10n.text("Double-tap the video to play or pause. With Double-Tap to Skip on, a double tap on the left or right skips back or forward instead.")) {
+                          + " " + L10n.text("With Double-Tap set to Seek, a double tap on the left or right of the video skips back or forward, and one in the middle plays or pauses.")
+                          + " " + L10n.text("On live TV there is nothing to skip, so a double tap set to Seek does nothing.")
+                          + (UIDevice.current.userInterfaceIdiom == .phone ? " " + L10n.text("Full Screen switches a video page's player in and out of full screen; elsewhere a double tap does nothing.") : "")
+                          + " " + L10n.text("With Off, a tap shows or hides the controls at once.")) {
                 // Off for those who'd rather a hold did nothing (#1149).
                 Picker(selection: $holdSpeed) {
                     Text(L10n.text("Off")).tag(SpeedBoost.off)
@@ -2260,10 +2375,18 @@ struct PlaybackSettingsView: View {
                 }
                 .accessibilityIdentifier("settings.skipInterval")
                 .settingsAnchor(.playbackRow("skipInterval"))
-                Toggle(isOn: $doubleTapSkips) {
-                    FormLabel(symbol: "hand.tap.fill", tint: .green, title: L10n.text("Double-Tap to Skip"))
+                // What two taps do (#3360): Full Screen only on iPhone, whose video page has a player to enlarge.
+                Picker(selection: $doubleTap) {
+                    Text(L10n.text("Play/Pause")).tag(PictureDoubleTap.playPause)
+                    Text(L10n.text("Seek")).tag(PictureDoubleTap.seek)
+                    if UIDevice.current.userInterfaceIdiom == .phone || doubleTap == .fullScreen {
+                        Text(L10n.text("Full Screen")).tag(PictureDoubleTap.fullScreen)
+                    }
+                    Text(L10n.text("Off")).tag(PictureDoubleTap.off)
+                } label: {
+                    FormLabel(symbol: "hand.tap.fill", tint: .green, title: L10n.text("Double-Tap"))
                 }
-                .settingsSwitch()
+                .accessibilityIdentifier("settings.doubleTap")
                 .settingsAnchor(.playbackRow("doubleTap"))
                 Toggle(isOn: $slidesLevels) {
                     FormLabel(symbol: "sun.max.fill", tint: .yellow, title: L10n.text("Brightness and Volume"))
@@ -2272,7 +2395,7 @@ struct PlaybackSettingsView: View {
                 .settingsAnchor(.playbackRow("brightness"))
             }
             // The speed every video starts at, chosen here so it sticks across relaunches.
-            SettingsGroup(title: L10n.text("Playback Speed"), footer: L10n.text("Each new title starts at this speed. A speed you pick in the player stays for that title's next episodes.")) {
+            SettingsGroup(title: L10n.text("Playback Speed"), footer: L10n.text("Each new title starts at this speed. A speed you pick in the player is remembered for that title and its episodes.")) {
                 Picker(selection: Binding(get: { playbackSpeed }, set: { playbackSpeed = $0; PlaybackSpeed.save($0) })) {
                     ForEach(PlaybackSpeed.speeds, id: \.self) { Text(PlaybackSpeed.speedLabel($0)).tag($0) }
                 } label: {
@@ -2281,6 +2404,16 @@ struct PlaybackSettingsView: View {
                 .accessibilityIdentifier("settings.playbackSpeed")
                 .onAppear { playbackSpeed = PlaybackSpeed.load() }
                 .settingsAnchor(.playbackRow("startSpeed"))
+            }
+            // What plays when a source offers several qualities, instead of asking on every new source (#2609, #1708).
+            SettingsGroup(title: L10n.text("Quality"), footer: QualityDefault.note) {
+                Picker(selection: Binding(get: { QualityDefault(rawValue: qualityDefault) ?? .standard }, set: { qualityDefault = $0.rawValue })) {
+                    ForEach(QualityDefault.allCases, id: \.self) { Text($0.title).tag($0) }
+                } label: {
+                    FormLabel(symbol: "sparkles.tv", tint: .purple, title: L10n.text("Default Quality"))
+                }
+                .accessibilityIdentifier("settings.qualityDefault")
+                .settingsAnchor(.playbackRow("videoQuality"))
             }
             // The iPhone's video page, with the player at its top (#885, #1065); iPad's player opens full screen.
             if UIDevice.current.userInterfaceIdiom == .phone {
@@ -2312,7 +2445,8 @@ struct PlaybackSettingsView: View {
             }
             // The full-screen controls: which edge the lock is on (#1922), and Picture in Picture for those who
             // never want it (#1731).
-            SettingsGroup(title: L10n.text("Controls"), footer: L10n.text("With Picture in Picture on, a video carries on in a small window when you leave the app.")) {
+            SettingsGroup(title: L10n.text("Controls"), footer: L10n.text("With Picture in Picture on, a video carries on in a small window when you leave the app.")
+                          + " " + L10n.text("With Play Sound in Background on, only its sound carries on instead, and the picture is back when you return.")) {
                 Picker(selection: Binding(get: { LockButtonSide.side(lockSide) }, set: { lockSide = $0.rawValue })) {
                     Text(L10n.text("Left")).tag(LockButtonSide.left)
                     Text(L10n.text("Right")).tag(LockButtonSide.right)
@@ -2327,6 +2461,13 @@ struct PlaybackSettingsView: View {
                 .settingsSwitch()
                 .accessibilityIdentifier("settings.pictureInPicture")
                 .settingsAnchor(.playbackRow("pip"))
+                // The sound alone when leaving the app (#2968), as a podcast or a concert is listened to.
+                Toggle(isOn: $playsSoundInBackground) {
+                    FormLabel(symbol: "speaker.wave.2.fill", tint: .pink, title: L10n.text("Play Sound in Background"))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.backgroundSound")
+                .settingsAnchor(.playbackRow("backgroundSound"))
                 Toggle(isOn: $keepsControlsVisible) {
                     FormLabel(symbol: "eye.fill", tint: .blue, title: L10n.text("Keep Controls Visible"))
                 }
@@ -2345,6 +2486,51 @@ struct PlaybackSettingsView: View {
                 .accessibilityIdentifier("settings.controlsHideDelay")
                 .settingsAnchor(.playbackRow("controlsHideDelay"))
                 #endif
+            }
+            // Which buttons the player shows (#3358), and one more to save the frame across from the lock (#2182).
+            // Picture in Picture's button goes with its switch above.
+            SettingsGroup(title: L10n.text("Player Buttons"), footer: L10n.text("Picture Size and Save Frame are in the player's Settings menu too.")) {
+                Toggle(isOn: $showsAirPlayButton) {
+                    FormLabel(symbol: "airplayvideo", tint: .blue, title: L10n.text("AirPlay"))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.button.airPlay")
+                .settingsAnchor(.playbackRow("buttonAirPlay"))
+                Toggle(isOn: $showsPictureSizeButton) {
+                    FormLabel(symbol: "aspectratio.fill", tint: .indigo, title: L10n.text("Picture Size"))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.button.pictureSize")
+                .settingsAnchor(.playbackRow("buttonPictureSize"))
+                if store.extrasUnlocked {
+                    Toggle(isOn: $showsDanmakuButton) {
+                        FormLabel(symbol: "text.bubble.fill", tint: .teal, title: L10n.text("Danmaku"))
+                    }
+                    .settingsSwitch()
+                    .accessibilityIdentifier("settings.button.danmaku")
+                    .settingsAnchor(.playbackRow("buttonDanmaku"))
+                }
+                // Off, the subtitles are in the player's Settings menu again (#3650).
+                Toggle(isOn: $showsSubtitlesButton) {
+                    FormLabel(symbol: "captions.bubble.fill", tint: .orange, title: L10n.text("Subtitles"))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.button.subtitles")
+                .settingsAnchor(.playbackRow("buttonSubtitles"))
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    Toggle(isOn: $showsRotateButton) {
+                        FormLabel(symbol: "rectangle.landscape.rotate", tint: .orange, title: L10n.text("Rotate"))
+                    }
+                    .settingsSwitch()
+                    .accessibilityIdentifier("settings.button.rotate")
+                    .settingsAnchor(.playbackRow("buttonRotate"))
+                }
+                Toggle(isOn: $showsSaveFrameButton) {
+                    FormLabel(symbol: "camera.fill", tint: .gray, title: L10n.text("Save Frame"))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.button.saveFrame")
+                .settingsAnchor(.playbackRow("buttonSaveFrame"))
             }
             SettingsGroup(footer: SettingsNote.playbackInfo + " " + L10n.text("Video Tags are the short labels above the progress bar in full screen, such as 4K and H265.")) {
                 FormLink(symbol: "captions.bubble.fill", tint: .orange, title: L10n.text("Subtitle Style")) { SubtitleStyleView() }
@@ -2368,6 +2554,13 @@ struct PlaybackSettingsView: View {
                 }
                 .settingsSwitch()
                 .settingsAnchor(.playbackRow("skipAds"))
+            }
+            // Its own group, so the long note sits under it as a footer rather than pushing the choice onto a line of its own.
+            if SubtitleTranslationEngine.onDeviceAvailable {
+                SubtitleTranslationEngineGroup {
+                    SubtitleTranslationEnginePicker(showsNote: false)
+                        .settingsAnchor(.playbackRow("translationEngine"))
+                }
             }
             if store.extrasUnlocked {
                 SettingsGroup(title: L10n.text("Danmaku"), footer: SettingsNote.danmaku) {
@@ -2399,6 +2592,7 @@ struct PlaybackSettingsView: View {
                         }
                         .settingsSwitch()
                         .settingsAnchor(.playbackRow("sharper"))
+                        if upscalesVideo { VideoUpscalerPicker() }
                     }
                     if VideoEnhancement.canSmooth {
                         Toggle(isOn: $smoothsVideo) {
@@ -2413,6 +2607,7 @@ struct PlaybackSettingsView: View {
                         }
                         .settingsSwitch()
                         .settingsAnchor(.playbackRow("hdr"))
+                        if convertsToHDR { HDRStrengthPicker().settingsAnchor(.playbackRow("hdrStrength")) }
                     }
                 }
             }
@@ -2430,6 +2625,9 @@ struct AppearanceSettingsView: View {
     @AppStorage("app.appearance") private var appearance = "system"
     @AppStorage(PhoneTabs.labelsKey) private var showsTabLabels = true
     @AppStorage(PhoneTabs.collapsesKey) private var collapsesTabBar = true
+    @AppStorage(MediaBadgeSetting.key) private var showsMediaBadges = true
+    /// The language picked here, "" for the system's (#3617).
+    @State private var language = AppLanguage.launched
     var body: some View {
         SettingsPage(title: L10n.text("Appearance & Tab Bar"), symbol: "paintpalette.fill") {
             SettingsGroup {
@@ -2452,6 +2650,26 @@ struct AppearanceSettingsView: View {
                 }
                 .accessibilityIdentifier("settings.appearance")
                 .settingsAnchor(.appearance)
+            }
+            // iOS can't reopen an app itself: the change shows the next time Yingxia opens.
+            SettingsGroup(footer: language == AppLanguage.launched ? nil : L10n.text("Close Yingxia and open it again to use the new language.")) {
+                Picker(selection: $language) {
+                    Text(L10n.text("System Language")).tag("")
+                    ForEach(AppLanguage.choices, id: \.code) { Text($0.name).tag($0.code) }
+                } label: {
+                    FormLabel(symbol: "globe", tint: .blue, title: L10n.text("Language"))
+                }
+                .onChange(of: language) { _, code in AppLanguage.choose(code) }
+                .accessibilityIdentifier("settings.language")
+                .settingsAnchor(.language)
+            }
+            SettingsGroup(footer: MediaBadgeSetting.note) {
+                Toggle(isOn: $showsMediaBadges) {
+                    FormLabel(symbol: "4k.tv.fill", tint: .orange, title: L10n.text("Media Badges"))
+                }
+                .settingsSwitch()
+                .accessibilityIdentifier("settings.mediaBadges")
+                .settingsAnchor(.mediaBadges)
             }
             SettingsGroup {
                 Picker(selection: Binding(get: { store.launchSection ?? .home }, set: { store.launchSection = $0 })) {
@@ -2543,6 +2761,13 @@ struct AddSubscriptionSheet: View {
                     }
                     .disabled(store.importing)
                 } footer: { Text(L10n.text("A TVBox JSON subscription, an M3U or TXT live playlist, or one Python (.py) or JavaScript (.js) spider.")) }
+                // A phone on the same network pastes the address into a page this device serves (#3719).
+                Section {
+                    NavigationLink { LANAddView() } label: {
+                        FormLabel(symbol: "qrcode", tint: .blue, title: L10n.text("Add from Another Device")).foregroundStyle(.primary)
+                    }
+                    .disabled(store.importing)
+                }
             }.settingsRows() }
             .settingsForm(L10n.text("Add Subscription"))
             .toolbar {
@@ -2560,11 +2785,19 @@ struct AddSubscriptionSheet: View {
         // jumped. Autofocus stays: it is what makes the paste-address flow work.
         .presentationDetents([.large])
         .onAppear { store.importError = nil; focused = true }
-        .fileImporter(isPresented: $choosesFile, allowedContentTypes: SubscriptionFile.types, allowsMultipleSelection: true) { result in
-            guard case .success(let files) = result else { return }
-            Task {
-                await store.importSubscriptionFiles(files)
-                if store.importError == nil { dismiss() }
+        .copyingFileImporter(isPresented: $choosesFile, allowedContentTypes: SubscriptionFile.types, allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let files):
+                Task {
+                    await store.importSubscriptionFiles(files)
+                    if store.importError == nil { dismiss() }
+                }
+            case .failure(let error):
+                // A failed pick used to vanish silently, and the sheet stayed open with nothing added (#3683).
+                // A cancelled picker is not an error.
+                if (error as? CocoaError)?.code != .userCancelled {
+                    store.importError = L10n.text("Couldn't read the file: %@", error.localizedDescription)
+                }
             }
         }
     }
@@ -2583,6 +2816,56 @@ struct AddSubscriptionSheet: View {
 enum SubscriptionFile {
     static let types: [UTType] = [.json, .pythonScript, .javaScript, .m3uPlaylist, .plainText, .data]
 }
+
+#if !os(tvOS)
+extension View {
+    /// `fileImporter`, except that on iPhone and iPad the picker hands over copies of the files rather than the files
+    /// in place. A sideloaded app run inside another one (LiveContainer) can't open files in place: the picker greyed
+    /// the files out, or Open did nothing (#3608, #3683). LiveContainer's own Fix File Picker switch forces copies for
+    /// that reason. Every import reads the file at once, so a copy is all it needs.
+    func copyingFileImporter(isPresented: Binding<Bool>, allowedContentTypes: [UTType], allowsMultipleSelection: Bool = false,
+                             onCompletion: @escaping (Result<[URL], Error>) -> Void) -> some View {
+        #if os(iOS)
+        sheet(isPresented: isPresented) {
+            CopyingDocumentPicker(types: allowedContentTypes, multiple: allowsMultipleSelection, isPresented: isPresented, picked: onCompletion)
+                .ignoresSafeArea()
+        }
+        #else
+        fileImporter(isPresented: isPresented, allowedContentTypes: allowedContentTypes,
+                     allowsMultipleSelection: allowsMultipleSelection, onCompletion: onCompletion)
+        #endif
+    }
+}
+#endif
+
+#if os(iOS)
+/// The system file picker, handing over copies (`asCopy`). A cancel reports nothing, as `fileImporter` does.
+private struct CopyingDocumentPicker: UIViewControllerRepresentable {
+    let types: [UTType]
+    let multiple: Bool
+    let isPresented: Binding<Bool>
+    let picked: (Result<[URL], Error>) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = multiple
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    @MainActor final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: CopyingDocumentPicker
+        init(_ parent: CopyingDocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            parent.isPresented.wrappedValue = false
+            parent.picked(.success(urls))
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { parent.isPresented.wrappedValue = false }
+    }
+}
+#endif
 
 /// One subscription: switch it on or off, move it (earlier subscriptions win duplicate sources), or remove it.
 struct SubscriptionDetailView: View {
@@ -3256,6 +3539,8 @@ struct TVSettingsView: View {
     @State private var skipsIntros = false
     @AppStorage(PlaybackSkipLookup.enabledKey) private var looksUpSkipTimes = false
     @AppStorage(AgentSettings.enabledKey) private var assistantOn = false
+    @AppStorage(MediaBadgeSetting.key) private var showsMediaBadges = true
+    @AppStorage(QualityDefault.key) private var qualityDefault = QualityDefault.standard.rawValue
 
     var body: some View {
         TVSettingsLayout {
@@ -3301,6 +3586,9 @@ struct TVSettingsView: View {
                 TVSettingsLink(title: L10n.text("App Icon"), value: AppIcons.shared.title) { AppIconSettingsView() }
                 TVSettingsLink(title: L10n.text("Color Theme"), value: ColorThemes.shared.current.title) { ColorThemeSettingsView() }
             }
+            TVSettingsSection(footer: MediaBadgeSetting.note) {
+                TVSettingsToggle(title: L10n.text("Media Badges"), isOn: $showsMediaBadges)
+            }
             TVSettingsSection(title: L10n.text("Playback"), footer: playbackFooter) {
                 if store.extrasUnlocked {
                     TVSettingsToggle(title: L10n.text("Show Danmaku"), isOn: $showsDanmaku)
@@ -3315,6 +3603,15 @@ struct TVSettingsView: View {
                         if on { PlayOnController.shared.start(store) } else { PlayOnController.shared.stop() }
                     }
                 TVSettingsLink(title: L10n.text("Play a URL")) { TVPlayURLPage() }
+            }
+            // What plays when a source offers several qualities (#2609, #1708). Selecting the row moves to the next choice.
+            TVSettingsSection(footer: QualityDefault.note) {
+                let mode = QualityDefault(rawValue: qualityDefault) ?? .standard
+                TVSettingsAction(title: L10n.text("Default Quality"), value: mode.title) {
+                    let all = QualityDefault.allCases
+                    qualityDefault = all[((all.firstIndex(of: mode) ?? 0) + 1) % all.count].rawValue
+                }
+                .accessibilityIdentifier("settings.qualityDefault")
             }
             // Where people look for it first (#1284): the switch, and where each title's times are set.
             TVSettingsSection(footer: L10n.text("Each series and audiobook keeps its own times. While one plays, open the menu in the playback controls, choose Skip intro / outro, and pick Intro Ends Here when the intro ends.")) {
@@ -3334,8 +3631,10 @@ struct TVSettingsView: View {
             if VideoEnhancement.offered {
                 TVSettingsSection(title: L10n.text("Picture"), footer: VideoEnhancement.note) {
                     if VideoEnhancement.canUpscale { TVSettingsToggle(title: L10n.text("Sharper Picture"), isOn: $upscalesVideo) }
+                    if upscalesVideo && VideoEnhancement.canUpscale { TVUpscalerRows() }
                     if VideoEnhancement.canSmooth { TVSettingsToggle(title: L10n.text("Smooth Motion (60 fps)"), isOn: $smoothsVideo) }
                     if VideoEnhancement.canConvertHDR { TVSettingsToggle(title: L10n.text("SDR to HDR"), isOn: $convertsToHDR) }
+                    if VideoEnhancement.canConvertHDR && convertsToHDR { TVHDRStrengthRow() }
                 }
             }
             TVSettingsSection(title: L10n.text("Advanced"),
@@ -3737,6 +4036,10 @@ struct TVAddSubscriptionPage: View {
                 }
                 .disabled(store.importing || empty)
             }
+            // Paste the address on a phone instead of typing it with the remote (#3719).
+            TVSettingsSection(footer: L10n.text("Scan the code with your phone's camera, or open the address in a browser on a device on the same network.")) {
+                TVSettingsLink(title: L10n.text("Add from Another Device")) { LANAddView() }
+            }
         }
     }
 }
@@ -4012,11 +4315,12 @@ struct SupportersSection: View {
 }
 #endif
 
-#if os(macOS)
-/// The app's own language on the Mac. macOS keeps it under System Settings › General › Language & Region ›
-/// Applications, where few look; Settings writes the same setting (AppleLanguages in the app's own defaults), so
-/// the two agree. Text is read in that language at launch, so a change shows after a restart.
-enum MacLanguage {
+#if os(macOS) || os(iOS)
+/// The app's own language. macOS keeps it under System Settings › General › Language & Region › Applications, where
+/// few look, and iOS shows it under Settings › Yingxia only once the device has a second preferred language (#3617);
+/// Settings writes the same setting (AppleLanguages in the app's own defaults), so they agree. Text is read in that
+/// language at launch, so a change shows after a restart.
+enum AppLanguage {
     static let key = "AppleLanguages"
     /// The languages the app is translated into (L10n.supportedLanguages), each named in itself.
     static let choices: [(code: String, name: String)] = [("en", "English"), ("zh-Hans", "简体中文"), ("zh-Hant", "繁體中文"), ("ja", "日本語"), ("ko", "한국어")]
@@ -4036,6 +4340,7 @@ enum MacLanguage {
         if code.isEmpty { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set([code], forKey: key) }
     }
 
+    #if os(macOS)
     /// Quits, and opens the app again once this copy has gone, so the two never run at once.
     @MainActor static func relaunch() {
         let reopen = Process()
@@ -4045,6 +4350,7 @@ enum MacLanguage {
         try? reopen.run()
         NSApp.terminate(nil)
     }
+    #endif
 }
 #endif
 
@@ -4169,3 +4475,23 @@ struct ProfilesView: View {
         .accessibilityAddTraits(open ? .isSelected : [])
     }
 }
+
+#if !os(tvOS)
+/// Settings › Watch Now: New Episode Alerts (#3875), the switch also in the Following Calendar's menu. What's New
+/// sent people to Settings for it, and it wasn't there.
+struct FollowAlertsSettingsGroup: View {
+    @AppStorage(FollowNotifications.alertsEnabledKey) private var alerts = true
+    var body: some View {
+        SettingsGroup(title: L10n.text("Following"),
+                      footer: L10n.text("Get a notification when a series you follow airs new episodes. The Following Calendar's menu has the same switch.")) {
+            Toggle(isOn: $alerts) {
+                FormLabel(symbol: "bell.badge.fill", tint: .red, title: L10n.text("New Episode Alerts"))
+            }
+            .settingsSwitch()
+            .onChange(of: alerts) { _, on in if on { FollowNotifications.requestAuthorizationIfNeeded() } }
+            .accessibilityIdentifier("settings.followAlerts")
+            .settingsAnchor(.followAlerts)
+        }
+    }
+}
+#endif

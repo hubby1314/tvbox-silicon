@@ -247,6 +247,23 @@ import Testing
         } catch { #expect(error.localizedDescription.contains("dav.test") && error.localizedDescription.contains("http://")) }
     }
 
+    /// #3505: a share whose http:// address redirects to https:// (as some hosted ones do) turned the right account
+    /// away, because URLSession drops `Authorization` on a redirect. It keeps it within the host now, and the share is
+    /// saved at the address it moved to.
+    @Test func aShareThatRedirectsKeepsItsAccount() async throws {
+        WebDAVStub.reset()
+        let client = WebDAV(session: WebDAVStub.session)
+        let server = try #require(try await client.probe(URL(string: "http://tls.test/NAS/")!, username: "me", password: "pw"))
+        #expect(server.address == "https://tls.test" && server.root == "/NAS")
+        #expect(WebDAVStub.calls == ["PROPFIND /NAS/ 0 Basic bWU6cHc=", "PROPFIND /NAS/ 0 Basic bWU6cHc="])
+        #expect(try await client.list(server, path: server.root).count == 2)
+        #expect(WebDAVStub.calls.count == 3)
+        // Another host isn't given the account.
+        WebDAVStub.reset()
+        await #expect(throws: TVError.self) { try await client.probe(URL(string: "http://away.test/NAS/")!, username: "me", password: "pw") }
+        #expect(WebDAVStub.calls.last == "PROPFIND /NAS/ 0 -")
+    }
+
     @Test func aWebDAVFilePlaysByRangedReadsWithTheAccount() async throws {
         WebDAVStub.reset()
         let server = AListServer(name: "NAS", address: "http://dav.test", root: "/NAS", username: "me", password: "pw", kind: .webdav)
@@ -277,6 +294,132 @@ import Testing
         let files = CloudFile.arranged(try await WebDAV.shared.list(server, path: server.root))
         let video = try #require(files.first { $0.name.hasSuffix(".mp4") })
         try await plays(WebDAV.shared.stream(server, path: video.id, name: video.name))
+    }
+
+    @Test func smbAddressesNameTheServerAndTheFolderToStartIn() throws {
+        // Typed as Windows shows it, or as Finder's Connect to Server takes it.
+        #expect(SMB.address(#"\\nas\video\Films"#)?.absoluteString == "smb://nas/video/Films")
+        #expect(SMB.address("http://nas:5005/video") == nil)
+        let typed = try #require(SMB.address("smb://192.168.1.10:4445/影视/Season 1"))
+        let split = try #require(SMB.split(typed))
+        #expect(split.address == "smb://192.168.1.10:4445" && split.root == "/影视/Season 1")
+        #expect(SMB.split(try #require(SMB.address("smb://nas")))?.root == "/")
+        // The first folder is the share; the top lists the shares.
+        #expect(SMB.share(of: "/") == nil)
+        #expect(SMB.share(of: "/video").map { [$0.share, $0.inside] } == ["video", ""])
+        #expect(SMB.share(of: "/video/Films/clip.mkv").map { [$0.share, $0.inside] } == ["video", "Films/clip.mkv"])
+        // Saved and loaded again it is still a share, which can't be searched.
+        let server = AListServer(name: "nas", address: "smb://nas", root: "/video", kind: .smb)
+        #expect(try JSONDecoder().decode(AListServer.self, from: JSONEncoder().encode(server)).isSMB)
+        #expect(!CloudFilesDrive.alist(server).searches)
+    }
+
+    @Test func smb1SignsInWithNTLMHashesAndReadsTheServersListings() throws {
+        func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+        // RFC 1320 and [MS-NLMP] 4.2.4.1.1.
+        #expect(hex(NTLMCrypto.md4(Data("abc".utf8))) == "a448017aaf21d8525fc10ae87aa6729d")
+        #expect(hex(NTLMCrypto.md4(Data())) == "31d6cfe0d16ae931b73c59d7e0c089c0")
+        #expect(hex(SMB1Client.ntowfv2(user: "User", password: "Password", domain: "Domain")) == "0c868a403bfd7a93a3001ef22ef02e3f")
+        #expect(hex(NTLMCrypto.rc4(key: Data("Key".utf8), data: Data("Plaintext".utf8))) == "bbf316e8d940af0ad3")
+
+        // Two SMB_FIND_FILE_BOTH_DIRECTORY_INFO entries: a hidden folder, then a 5 GB file.
+        func entry(_ name: String, attributes: UInt32, size: UInt64, last: Bool) -> Data {
+            let utf16 = Data(name.utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
+            var entry = SMB1Writer()
+            entry.u32(last ? 0 : UInt32(94 + utf16.count)); entry.u32(0); entry.u64(0); entry.u64(0)
+            entry.u64(133_000_000_000_000_000); entry.u64(0); entry.u64(size); entry.u64(size); entry.u32(attributes)
+            entry.u32(UInt32(utf16.count)); entry.u32(0); entry.u8(0); entry.u8(0); entry.append(Data(count: 24)); entry.append(utf16)
+            return entry.data
+        }
+        let entries = SMB1Client.entries(entry("$RECYCLE.BIN", attributes: 0x16, size: 0, last: false) + entry("第1集.mkv", attributes: 0x20, size: 5 << 30, last: true), count: 2)
+        #expect(entries.map(\.name) == ["$RECYCLE.BIN", "第1集.mkv"])
+        #expect(entries[0].isFolder && entries[0].isHidden && entries[0].isSystem && !entries[1].isFolder && entries[1].size == 5 << 30)
+        #expect(entries[1].modified.map { abs($0.timeIntervalSince1970 - 1_655_526_400) < 1 } == true)
+        // A short answer gives what it holds.
+        #expect(SMB1Client.entries(entry("a", attributes: 0, size: 0, last: false).dropLast(), count: 3).isEmpty)
+
+        // NetrShareEnum's answer at level 1: "影视" (disk) and "IPC$" (special IPC), with remarks.
+        var stub = SMB1Writer()
+        stub.u32(1); stub.u32(1); stub.u32(0x2_0000); stub.u32(2); stub.u32(0x2_0004); stub.u32(2)
+        stub.u32(0x2_0008); stub.u32(0); stub.u32(0x2_000C); stub.u32(0x2_0010); stub.u32(0x8000_0003); stub.u32(0x2_0014)
+        for text in ["影视", "", "IPC$", "IPC Service"] {
+            let units = Array(text.utf16) + [0]
+            stub.align(4); stub.u32(UInt32(units.count)); stub.u32(0); stub.u32(UInt32(units.count))
+            units.forEach { stub.u16($0) }
+        }
+        stub.align(4); stub.u32(2); stub.u32(0); stub.u32(0)
+        let shares = try SMB1Client.shareList(stub.data)
+        #expect(shares.map(\.name) == ["影视", "IPC$"] && shares.map(\.type) == [0, 0x8000_0003])
+        // The request names the server.
+        #expect(SMB1Client.shareEnumStub(host: "nas").count == 4 + 12 + 12 + 20 + 4 + 8)
+    }
+
+    /// A real SMB share: TVBOX_SMB_URL (smb://host[:port]/share) holding Films/clip.mp4, Films/clip.mkv and
+    /// "Films/Season 1/第1集 random.bin", whose copy is at TVBOX_SMB_RANDOM; TVBOX_SMB_USER/PASSWORD for its account.
+    /// impacket's smbserver.py makes one: `smbserver.py -smb2support -port 4445 -username u -password p video <folder>`;
+    /// without -smb2support it speaks only SMB 1, and TVBOX_SMB_DIALECT=1 checks that SMB 1 was used. TVBOX_SMB_MANY is
+    /// how many files the share's Many folder holds, more than one answer lists.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["TVBOX_SMB_URL"] != nil))
+    func aRealSMBShareListsReadsAndPlays() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let address = try #require(SMB.address(environment["TVBOX_SMB_URL"]!))
+        let user = environment["TVBOX_SMB_USER"] ?? "", password = environment["TVBOX_SMB_PASSWORD"] ?? ""
+        let server = try #require(try await SMB.shared.probe(address, username: user, password: password))
+        #expect(server.isSMB && server.root.split(separator: "/").count == 1)
+        let share = String(server.root.dropFirst())
+        #expect(try await SMB.shared.speaksSMB1(server, share: share) == (environment["TVBOX_SMB_DIALECT"] == "1"))
+        // Without a share in the address, browsing starts at the server's shares.
+        let shares = try await SMB.shared.list(AListServer(name: "nas", address: server.address, username: user, password: password, kind: .smb), path: "/")
+        // Share names don't mind case (impacket lists them in capitals).
+        #expect(shares.contains { ("/" + $0.name).lowercased() == server.root.lowercased() && $0.isFolder } && !shares.contains { $0.name.hasSuffix("$") })
+        let top = CloudFile.arranged(try await SMB.shared.list(server, path: server.root))
+        // Hidden files stay out of sight.
+        #expect(top.contains { $0.name == "Films" && $0.isFolder } && !top.contains { $0.name.hasPrefix(".") })
+        // The server closed the idle session: the next call opens a new one instead of failing.
+        await SMB.shared.dropConnections()
+        let films = try await SMB.shared.list(server, path: server.root + "/Films")
+        #expect(Set(films.map(\.name)).isSuperset(of: ["clip.mp4", "clip.mkv", "Season 1"]))
+        let random = try #require(try await SMB.shared.list(server, path: server.root + "/Films/Season 1").first)
+        #expect(random.name == "第1集 random.bin" && random.size == 7_340_033)
+        if let many = environment["TVBOX_SMB_MANY"].flatMap(Int.init) {
+            let files = try await SMB.shared.list(server, path: server.root + "/Many")
+            #expect(files.count == many && Set(files.map(\.name)).count == many)
+        }
+
+        // Ranges read through the loopback address are the file's bytes, across reads and at the end.
+        let source = try await SMB.shared.source(server, path: random.id, name: random.name)
+        #expect(source.length == 7_340_033)
+        if let copy = environment["TVBOX_SMB_RANDOM"].flatMap({ FileManager.default.contents(atPath: $0) }) {
+            for (from, to) in [(0, 99), (1_048_000, 3_200_000), (7_340_000, 7_340_032)] {
+                var request = URLRequest(url: source.url)
+                request.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                #expect((response as? HTTPURLResponse)?.statusCode == 206)
+                #expect(data == copy[from...to], "bytes \(from)-\(to)")
+            }
+        }
+
+        let mp4 = try #require(films.first { $0.name == "clip.mp4" })
+        try await plays(SMB.shared.stream(server, path: mp4.id, name: mp4.name))
+        // An MKV is read for Remux, like a drive's.
+        let mkv = try #require(films.first { $0.name == "clip.mkv" })
+        let stream = try await SMB.shared.stream(server, path: mkv.id, name: mkv.name)
+        #expect(await CloudStreams.needsRemux(stream))
+        CloudStreams.stop(stream)
+
+        // A wrong password, and a share that isn't there, are told in words.
+        if !user.isEmpty {
+            await #expect(throws: TVError.self) {
+                try await SMB.shared.check(AListServer(name: "nas", address: server.address, root: server.root, username: user, password: "wrong", kind: .smb))
+            }
+        }
+        await #expect(throws: TVError.self) {
+            try await SMB.shared.check(AListServer(name: "nas", address: server.address, root: "/nosuchshare", username: user, password: password, kind: .smb))
+        }
+        // Nothing listens there.
+        await #expect(throws: TVError.self) {
+            try await SMB.shared.check(AListServer(name: "nas", address: "smb://127.0.0.1:9", root: "/video", kind: .smb))
+        }
     }
 
     @Test func anEmbyServerIsFoundByTheAddressItsWebAppOpensAt() async throws {
@@ -324,7 +467,7 @@ import Testing
         // Opened before the root (a page brought back), the libraries are looked up first, once.
         let films = CloudFile.arranged(try await client.list(server, id: "films"))
         #expect(films.map(\.name) == ["Arrival (2016).mkv", "Heat (1995).mp4"] && films[0].artwork != nil)
-        let wide = "EnableImageTypes=Primary&EnableUserData=false&Fields=Path,Container&ImageTypeLimit=1"
+        let wide = "EnableImageTypes=Primary&Fields=Path,Container&ImageTypeLimit=1"
         #expect(EmbyStub.calls.suffix(2) == ["GET /emby/Users/u1/Views tok-1",
                                              "GET /emby/Users/u1/Items?\(wide)&IncludeItemTypes=Movie&ParentId=films&Recursive=true&SortBy=SortName tok-1"])
         _ = try await client.list(server, id: "shows")
@@ -345,7 +488,7 @@ import Testing
         let client = Emby(session: EmbyStub.session)
         let second = try await client.page(server, id: "films", page: 2, size: 50)
         #expect(second.pages == 3 && second.files.count == 2)
-        let wide = "EnableImageTypes=Primary&EnableUserData=false&Fields=Path,Container&ImageTypeLimit=1"
+        let wide = "EnableImageTypes=Primary&Fields=Path,Container&ImageTypeLimit=1"
         #expect(EmbyStub.calls.last == "GET /emby/Users/u1/Items?\(wide)&IncludeItemTypes=Movie&Limit=50&ParentId=films&Recursive=true&SortBy=SortName&StartIndex=50 tok-1")
         let home = try await client.page(server, id: "home", page: 1, size: 50)
         #expect(home.pages == 1 && EmbyStub.calls.last == "GET /emby/Users/u1/Items?Fields=Path,Container&ParentId=home&SortBy=SortName tok-1")
@@ -616,13 +759,24 @@ final class WebDAVStub: URLProtocol, @unchecked Sendable {
         configuration.protocolClasses = [WebDAVStub.self]
         return URLSession(configuration: configuration)
     }()
-    override class func canInit(with request: URLRequest) -> Bool { request.url?.host() == "dav.test" }
+    override class func canInit(with request: URLRequest) -> Bool { ["dav.test", "tls.test", "away.test"].contains(request.url?.host() ?? "") }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let url = request.url, let client else { return }
         let path = url.path(percentEncoded: true), account = request.value(forHTTPHeaderField: "Authorization")
         let depth = request.value(forHTTPHeaderField: "Depth") ?? "-"
         Self.lock.withLock { Self.log.append("\(request.httpMethod ?? "-") \(path) \(depth) \(account ?? "-")") }
+        // tls.test answers http:// with a 308 to https:// (away.test to another host), as URLSession follows it: the
+        // method, body and Depth stay, the account goes.
+        if url.scheme == "http", let host = url.host(), host != "dav.test" {
+            let target = URL(string: (host == "tls.test" ? "https://tls.test" : "https://dav.test") + path)!
+            var next = request
+            next.url = target
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+            let moved = HTTPURLResponse(url: url, statusCode: 308, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+            client.urlProtocol(self, wasRedirectedTo: next, redirectResponse: moved)
+            return
+        }
         let folder = #"<D:response><D:href>/NAS/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getlastmodified>Fri, 30 Oct 2026 07:40:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#
         let file = #"<D:response><D:href>http://dav.test/NAS/S01E01%20%231.mp4</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>1048576</D:getcontentlength><D:getlastmodified>Fri, 30 Oct 2026 07:40:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat><D:propstat><D:prop><D:quota/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"#
         let subfolder = #"<D:response><D:href>/NAS/%E5%89%A7%E9%9B%86/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#

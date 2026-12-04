@@ -44,10 +44,18 @@ import TVCore
     var fontSize: Double { didSet { UserDefaults.standard.set(fontSize, forKey: "novel.fontSize") } }
     /// Line pitch as a multiple of the font size.
     var lineHeight: Double { didSet { UserDefaults.standard.set(lineHeight, forKey: "novel.lineHeight") } }
+    var autoAdvancePagesPerMinute: Double { didSet { UserDefaults.standard.set(autoAdvancePagesPerMinute, forKey: "novel.autoAdvancePagesPerMinute") } }
     /// Space at the sides of the page, in points.
     var margin: Double { didSet { UserDefaults.standard.set(margin, forKey: "novel.margin") } }
     var font: NovelFontChoice { didSet { UserDefaults.standard.set(font.rawValue, forKey: "novel.font") } }
     var theme: NovelTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "novel.theme") } }
+    /// The theme to follow when Automatic turns to dark (#3230); nil keeps `theme` for both halves of the day.
+    var darkTheme: NovelTheme? {
+        didSet {
+            if let darkTheme { UserDefaults.standard.set(darkTheme.rawValue, forKey: "novel.darkTheme") }
+            else { UserDefaults.standard.removeObject(forKey: "novel.darkTheme") }
+        }
+    }
     var appearance: NovelAppearance { didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "novel.appearance") } }
     var pageTurn: NovelPageTurn { didSet { UserDefaults.standard.set(pageTurn.rawValue, forKey: "novel.pageTurn") } }
     /// Space after each paragraph as a multiple of the font size (#1430).
@@ -56,15 +64,24 @@ import TVCore
     var verticalMargin: Double { didSet { UserDefaults.standard.set(verticalMargin, forKey: "novel.verticalMargin") } }
     /// iPhone and iPad: pages turn with a curl as in Books (仿真翻页, #1437/#1452) instead of sliding.
     var curl: Bool { didSet { UserDefaults.standard.set(curl, forKey: "novel.curl") } }
+    /// A tap in the outer zones turns a page (#3175): in scroll mode the top and bottom 30%, in
+    /// pages mode the left and right 30%. Off, a tap only shows or hides the chrome, so a tap near
+    /// the top or bottom never jumps a page by mistake.
+    var tapToTurn: Bool { didSet { UserDefaults.standard.set(tapToTurn, forKey: "novel.tapToTurn") } }
     /// The script chapters are shown in (#1007).
     var script: NovelScript { didSet { UserDefaults.standard.set(script.rawValue, forKey: "novel.script") } }
     /// How strongly the background picture shows through the page colour (#1265).
     var backgroundOpacity: Double { didSet { UserDefaults.standard.set(backgroundOpacity, forKey: "novel.backgroundOpacity") } }
+    /// The text colour set apart from the theme (#3204); `.theme` follows the theme.
+    var textColor: NovelTextColor { didSet { UserDefaults.standard.set(textColor.rawValue, forKey: "novel.textColor") } }
+    /// The page colour set apart from the theme (#3231); `.theme` follows the theme.
+    var pageColor: NovelPageColor { didSet { UserDefaults.standard.set(pageColor.rawValue, forKey: "novel.pageColor") } }
     /// The picture behind the page, decoded off the main thread when the reader first opens; nil when none is set.
     private(set) var backgroundImage: CGImage?
     @ObservationIgnored private var backgroundLoaded = false
 
     static let lineHeightRange: ClosedRange<Double> = 1.3...2.4
+    static let autoAdvanceRange: ClosedRange<Double> = 2...20
     static let paragraphSpacingRange: ClosedRange<Double> = 0...1.6
     static let backgroundOpacityRange: ClosedRange<Double> = 0.1...1
     #if os(tvOS)
@@ -121,19 +138,25 @@ import TVCore
         fontSize = Self.fontRange.contains(size) ? size : Self.defaultFont
         let height = defaults.double(forKey: "novel.lineHeight")
         lineHeight = Self.lineHeightRange.contains(height) ? height : 1.75
+        let autoAdvanceSpeed = defaults.object(forKey: "novel.autoAdvancePagesPerMinute") as? Double ?? 8
+        autoAdvancePagesPerMinute = min(Self.autoAdvanceRange.upperBound, max(Self.autoAdvanceRange.lowerBound, autoAdvanceSpeed))
         let margin = defaults.double(forKey: "novel.margin")
         self.margin = Self.marginRange.contains(margin) ? margin : Self.defaultMargin
         font = NovelFontChoice(rawValue: defaults.string(forKey: "novel.font") ?? "") ?? .songti
         theme = NovelTheme(rawValue: defaults.string(forKey: "novel.theme") ?? "") ?? .sepia
+        darkTheme = defaults.string(forKey: "novel.darkTheme").flatMap { NovelTheme(rawValue: $0) }
         appearance = NovelAppearance(rawValue: defaults.string(forKey: "novel.appearance") ?? "") ?? .automatic
         pageTurn = NovelPageTurn(rawValue: defaults.string(forKey: "novel.pageTurn") ?? "") ?? .pages
         let paragraph = defaults.object(forKey: "novel.paragraphSpacing") as? Double ?? NovelTypeStyle.standardParagraphSpacing
         paragraphSpacing = Self.paragraphSpacingRange.contains(paragraph) ? paragraph : NovelTypeStyle.standardParagraphSpacing
         verticalMargin = min(Self.verticalMarginRange.upperBound, max(0, defaults.double(forKey: "novel.verticalMargin")))
         curl = defaults.bool(forKey: "novel.curl")
+        tapToTurn = defaults.object(forKey: "novel.tapToTurn") as? Bool ?? true
         script = NovelScript(rawValue: defaults.string(forKey: "novel.script") ?? "") ?? .original
         let opacity = defaults.object(forKey: "novel.backgroundOpacity") as? Double ?? 0.35
         backgroundOpacity = Self.backgroundOpacityRange.contains(opacity) ? opacity : 0.35
+        textColor = NovelTextColor(rawValue: defaults.string(forKey: "novel.textColor") ?? "") ?? .theme
+        pageColor = NovelPageColor(rawValue: defaults.string(forKey: "novel.pageColor") ?? "") ?? .theme
         recompute()
         NotificationCenter.default.addObserver(forName: NovelSources.changedNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { NovelStore.shared.reloadSources() }
@@ -406,6 +429,64 @@ extension Color {
     }
 }
 
+/// The text colour, apart from the theme (#3204): `theme` keeps the theme's own. The reader's white tired
+/// the eyes on a long night, and black was the only pair the twelve themes could not offer on their own.
+enum NovelTextColor: String, CaseIterable, Identifiable {
+    case theme, black, white, gray, sepia, blue
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .theme: L10n.text("Theme")
+        case .black: L10n.text("Black")
+        case .white: L10n.text("White")
+        case .gray: L10n.text("Gray")
+        case .sepia: L10n.text("Sepia")
+        case .blue: L10n.text("Blue")
+        }
+    }
+    /// The colour to use, or nil to follow the theme.
+    var hex: UInt32? {
+        switch self {
+        case .theme: nil
+        case .black: 0x1A1A1A
+        case .white: 0xF2F2F2
+        case .gray: 0x767676
+        case .sepia: 0x6B4A2A
+        case .blue: 0x2A4A76
+        }
+    }
+    var color: Color? { hex.map { Color(novelHex: $0) } }
+}
+
+/// The page colour, apart from the theme (#3231): `theme` keeps the theme's own. Set beside the text colour,
+/// the two make a pair no theme had.
+enum NovelPageColor: String, CaseIterable, Identifiable {
+    case theme, white, black, gray, sepia, green
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .theme: L10n.text("Theme")
+        case .white: L10n.text("White")
+        case .black: L10n.text("Black")
+        case .gray: L10n.text("Gray")
+        case .sepia: L10n.text("Sepia")
+        case .green: L10n.text("Green")
+        }
+    }
+    /// The colour to use, or nil to follow the theme.
+    var hex: UInt32? {
+        switch self {
+        case .theme: nil
+        case .white: 0xFFFFFF
+        case .black: 0x1C1C1E
+        case .gray: 0xD6D6D6
+        case .sepia: 0xF1E8D0
+        case .green: 0xC9D6B0
+        }
+    }
+    var color: Color? { hex.map { Color(novelHex: $0) } }
+}
+
 // MARK: - Covers and cards
 
 /// A book cover from its source (with the headers it asks for); a titled placeholder when it has none.
@@ -513,11 +594,11 @@ enum NovelLayout {
 }
 
 /// A titled row of books that scrolls sideways, as the Manga and Watch Now shelves.
-struct NovelShelfRow<Item: Identifiable>: View {
+struct NovelShelfRow<Item: Identifiable, Content: View>: View {
     let title: String
     let items: [Item]
     var route: Route? = nil
-    let link: (Item) -> NovelBookLink
+    let link: (Item) -> Content
 
     var body: some View {
         #if os(tvOS)

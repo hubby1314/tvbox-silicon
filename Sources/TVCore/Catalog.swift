@@ -348,7 +348,7 @@ public struct CatalogClient: Sendable {
         parts.queryItems = (parts.queryItems ?? []).filter { values[$0.name] == nil } + values.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
         // A query item keeps `+`, which servers read as a space: escape it in the filters (base64 has `+`).
         parts.percentEncodedQueryItems = parts.percentEncodedQueryItems?.map { item in
-            params[item.name] == nil || !["ext", "f"].contains(item.name) ? item
+            values[item.name] == nil || !["ext", "extend", "f"].contains(item.name) ? item
                 : URLQueryItem(name: item.name, value: item.value?.replacingOccurrences(of: "+", with: "%2B"))
         }
         guard let url = parts.url else { throw TVError.invalidURL }
@@ -360,8 +360,12 @@ public struct CatalogClient: Sendable {
         do {
             let json = try await perform(params, fresh: fresh)
             await SourceHealth.shared.record(site, origin: origin, seconds: started.duration(to: .now).seconds, error: nil)
+            DeveloperServer.shared.call(site: site, origin: origin, params: params, seconds: started.duration(to: .now).seconds, answer: json, error: nil)
             return json
         } catch {
+            if !(error is CancellationError) {
+                DeveloperServer.shared.call(site: site, origin: origin, params: params, seconds: started.duration(to: .now).seconds, answer: nil, error: error)
+            }
             // #3521: a line that won't play is that line's, or the viewer's drive account's (Quark full or signed out,
             // a UC transfer timing out), not the source's. Two such lines in a row paused a cloud-drive source in
             // Global Search for hours, while its search answered every time it was asked on its own page.
@@ -784,11 +788,12 @@ public struct CatalogClient: Sendable {
         return Channel(name: choice.name, group: plan.group, url: try WebAddress.resolve(address), headers: plan.headers, subtitles: plan.subtitles, skips: plan.skips)
     }
 
-    /// `aid_cid[_ep]` from a Bili spider's proxy address (`…/proxy?do=bili&aid=…&cid=…&ep=…`).
+    /// `aid_cid[_ep]` from a Bili spider's proxy address (`…/proxy?do=bili&aid=…&cid=…&ep=…`). Its film and TV
+    /// sibling asks for the same video with `do=biliys` (and a `bvid` the id doesn't need) (#4101).
     static func bilibiliProxyID(_ address: String) -> String? {
         let items = pluginProxyQuery(address)
         func parameter(_ name: String) -> String? { items.first(where: { $0.name == name })?.value.flatMap { UInt64($0) != nil ? $0 : nil } }
-        guard items.first(where: { $0.name == "do" })?.value == "bili", let aid = parameter("aid"), let cid = parameter("cid") else { return nil }
+        guard let mode = items.first(where: { $0.name == "do" })?.value, mode == "bili" || mode == "biliys", let aid = parameter("aid"), let cid = parameter("cid") else { return nil }
         return [aid, cid, parameter("ep")].compactMap { $0 }.joined(separator: "_")
     }
 

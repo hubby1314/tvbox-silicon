@@ -13,14 +13,19 @@ import TVCore
 ///   further in): spreads and white margins to check splitting and trimming on, without a site. Simulators read the
 ///   Mac's folders as they are. `-qaMangaLandscape 1` turns an iPhone or iPad simulator to landscape first;
 ///   `-qaMangaTwoPages 0|1`, `-qaMangaFirstPageAlone 0|1` set the two-page switches;
+///   `-qaMangaLocalChapters <n>` makes them n chapters;
 ///   `-qaMangaReadUpTo <n>` and `-qaMangaBookmarks <n,n>` do what a chapter's long-press menu does, on its comic's page.
 ///   `-qaMangaTurn <n>` turns n screens on in the paged reader, `-qaMangaTurn back<n>` back.
+///   `-qaMangaFailChapter <n>`: chapter n (from 0) fails to open after 3 s, as a chapter a site refuses (#1726).
 /// - Cached chapters (#3700): `-qaMangaDownload all|unread|<n,n>` caches chapters of the comic `-qaMangaOpen` opens,
 ///   `-qaMangaSelect <n,n>` chooses chapters on its page; `-qaMangaDownloads 1` opens Cached Comics, `comic` the first
 ///   cached comic's chapters. `-qaMangaOffline 1` makes every comic site and page request fail, as in airplane mode.
 @MainActor enum MangaQA {
     private static var started = false
     static let localSource = "qa-local"
+    nonisolated static var failingChapter: Int? {
+        UserDefaults.standard.object(forKey: "qaMangaFailChapter") == nil ? nil : UserDefaults.standard.integer(forKey: "qaMangaFailChapter")
+    }
 
     static func localPages() -> [String] {
         guard let folder = UserDefaults.standard.string(forKey: "qaMangaLocal"),
@@ -103,7 +108,9 @@ struct MangaQASideways: ViewModifier {
 /// Opens the reader on `-qaMangaLocal`'s pictures the way a comic's page does: full screen, or in the window on the Mac.
 private struct MangaQALocalReader: View {
     @State private var reading: MangaReading?
-    private let local = MangaReading(comic: MangaComic(id: "qa", sourceKey: MangaQA.localSource, title: "QA Pages"), chapters: [],
+    /// `-qaMangaLocalChapters <n>`: the pictures as n chapters, for the reader's chapter list (#3917).
+    private let local = MangaReading(comic: MangaComic(id: "qa", sourceKey: MangaQA.localSource, title: "QA Pages"),
+                                     chapters: (0..<UserDefaults.standard.integer(forKey: "qaMangaLocalChapters")).map { MangaChapter(id: "qa-\($0 + 1)", title: "Chapter \($0 + 1)") },
                                      chapter: 0, page: UserDefaults.standard.integer(forKey: "qaMangaStartPage"))
     var body: some View {
         #if os(macOS)

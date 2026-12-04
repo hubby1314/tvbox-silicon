@@ -61,6 +61,7 @@ struct DoubanSubjectEditor: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(match.title).font(.headline)
                             if let score = match.score { Text(score.caption).font(.subheadline).foregroundStyle(.secondary) }
+                            else { Text(L10n.text("This title has no Douban score yet.")).font(.subheadline).foregroundStyle(.secondary) }
                         }
                         .padding(.vertical, 2)
                     }
@@ -95,6 +96,7 @@ struct DoubanSubjectEditor: View {
             if let match {
                 Text(match.title).font(.headline)
                 if let score = match.score { Text(score.caption).foregroundStyle(.secondary) }
+                else { Text(L10n.text("This title has no Douban score yet.")).foregroundStyle(.secondary) }
             } else if failed {
                 Text(L10n.text("Could not find a matching Douban title.")).foregroundStyle(.secondary)
             }
@@ -783,8 +785,6 @@ struct TMDBInfoGrid: View {
 struct TMDBFooter: View {
     let lookup: TMDBLookup
     let title: String
-    /// Opens the Douban matcher, beside TMDB's own (#3619); nil where the page doesn't offer it.
-    var matchDouban: (() -> Void)? = nil
     @State private var choosing = false
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -798,13 +798,6 @@ struct TMDBFooter: View {
                     #else
                     .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     #endif
-            }
-            if let matchDouban {
-                // Its own line: beside the two above it, a phone cut one of them short.
-                Button(L10n.text("Match Douban Title"), action: matchDouban)
-                    .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .accessibilityIdentifier("detail.douban.footerMatch")
             }
             Text(L10n.text("This product uses the TMDB API but is not endorsed or certified by TMDB."))
                 .font(.caption2).foregroundStyle(.tertiary)

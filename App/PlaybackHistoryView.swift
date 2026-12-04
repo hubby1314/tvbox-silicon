@@ -176,6 +176,9 @@ enum HistoryMetrics {
     #else
     static let card: CGFloat = 120
     #endif
+    /// Continue Watching on Watch Now: 16:9 cards twice as wide. The History page keeps portrait covers.
+    static let landscapeCard = card * 2
+    static let landscapeShape: CGFloat = 16.0 / 9.0
 }
 
 enum HistoryFormat {
@@ -199,12 +202,17 @@ struct HistoryCard: View {
     /// Whether the card is selected while managing history; nil outside managing.
     var selection: Bool? = nil
     var details = false
+    var posterAspectRatio: CGFloat = 2.0 / 3.0
+    var cardWidth: CGFloat = HistoryMetrics.card
     /// Replaces resuming, for managing.
     var action: (() -> Void)? = nil
     @State private var hovering = false
     /// The TMDB work a Cloud Files folder's history entry found (#2894): its context carries no poster and the raw
     /// folder name, while the file list and poster wall look the title up through CloudPosters.
     @State private var cloudWork: CloudPosters.Work?
+    /// A landscape card's TMDB backdrop, when this device already matched the title (never a new search).
+    @State private var backdrop: URL?
+    private var landscape: Bool { posterAspectRatio > 1 }
     @AppStorage(HistoryFileDetails.key) private var showsFileDetails = false
     /// Touch has no hover, so the empty heart stays available there. The remote cannot press a heart on a card (the
     /// card's menu has Like), so Apple TV shows only a saved one.
@@ -246,7 +254,10 @@ struct HistoryCard: View {
         .animation(.smooth(duration: 0.15), value: hovering)
         #endif
         // Only cards on screen ask; one scrolled away before its turn gives the turn up.
-        .task(id: entry.id) { await lookUpCloudPoster() }
+        .task(id: entry.id) {
+            if landscape { await lookUpBackdrop() }
+            await lookUpCloudPoster()
+        }
     }
 
     /// A Cloud Files folder's history entry carries no poster and the raw folder name (#2894), so its card looks the
@@ -256,6 +267,13 @@ struct HistoryCard: View {
         let name = MediaName(entry.context.videoName, isFile: false)
         guard name.isTitle else { return }
         if let found = await CloudPosters.shared.work(for: name), !Task.isCancelled { cloudWork = found }
+    }
+
+    /// Landscape cards show the title's TMDB backdrop when its page already matched it, as Up Next does; otherwise the
+    /// title's own cover, which stands whole over a blur of itself when it is portrait (`PosterImage.shape`).
+    private func lookUpBackdrop() async {
+        guard backdrop == nil, let found = await WatchNowHeroState.knownDetails(entry.context)?.backdrop, !Task.isCancelled else { return }
+        backdrop = found
     }
 
     /// Remove control, rose under the pointer. A pointer shows it; the context menu stays for touch and the remote.
@@ -327,8 +345,16 @@ struct HistoryCard: View {
 
     private var cardLabel: some View {
         VStack(alignment: centredCaptions ? .center : .leading, spacing: 8) {
-            Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay { PosterImage(url: entry.context.poster ?? cloudWork?.poster, headers: entry.context.posterHeaders ?? [:]) }
+            Color.clear.aspectRatio(posterAspectRatio, contentMode: .fit)
+                .overlay {
+                    if let backdrop {
+                        PosterImage(url: backdrop)
+                    } else {
+                        PosterImage(url: entry.context.poster ?? cloudWork?.poster, headers: entry.context.posterHeaders ?? [:],
+                                    shape: landscape ? posterAspectRatio : nil)
+                    }
+                }
+                #if os(tvOS)
                 .coverOverlay(alignment: .bottom) {
                     if entry.duration > 0 {
                         // White on the artwork, as in the TV app: the accent is near-black in light mode.
@@ -339,6 +365,14 @@ struct HistoryCard: View {
                         .frame(height: 5).padding(10)
                     }
                 }
+                #else
+                // A ring and the percentage in the corner, smaller than a bar across the cover's foot.
+                .coverOverlay(alignment: .bottomTrailing) {
+                    if entry.duration > 0 {
+                        HistoryProgressBadge(progress: entry.progress, finished: entry.completed).padding(8)
+                    }
+                }
+                #endif
                 .coverOverlay(alignment: .topTrailing) {
                     if let selection {
                         Image(systemName: selection ? "checkmark.circle.fill" : "circle")
@@ -384,11 +418,11 @@ struct HistoryCard: View {
                 Text(HistoryFormat.status(entry)).font(.caption).monospacedDigit().foregroundStyle(.tertiary).lineLimit(1)
                     .cardCaption()
             } else {
-                // The bar on the poster already says how far; the line names the episode.
+                // The poster already says how far; the line names the episode.
                 Text(episodeLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1).cardCaption()
             }
         }
-        .frame(width: details ? nil : HistoryMetrics.card)
+        .frame(width: details ? nil : cardWidth)
         .frame(maxWidth: details ? .infinity : nil, alignment: .leading)
     }
 
@@ -441,10 +475,11 @@ struct WatchedMenuButtons: View {
     }
 }
 
-private extension View {
+extension View {
     /// Asks before removing history. Off Apple TV it hangs on the button that asked (the selection bar's Delete or
     /// the bar's More menu, never both on screen): an iPad shows it as a popover pointing at its source, and hung on
     /// the whole page it pointed at the top edge, under the tab bar, its title cut off and its message gone (#3446).
+    /// Shared with Watch Now's Clear history button (#3520), so the same confirmation guards both places.
     func historyDeleteConfirmation(isPresented: Binding<Bool>, perform: @escaping () -> Void) -> some View {
         confirmationDialog(L10n.text("Remove selected history and its cached content?"), isPresented: isPresented, titleVisibility: .visible) {
             Button(L10n.text("Remove from history"), role: .destructive, action: perform)
@@ -478,3 +513,35 @@ private struct HistoryDetailsDestination: ViewModifier {
             }
     }
 }
+
+#if !os(tvOS)
+/// How far a title got, in its cover's corner: a ring and the percentage on a dark plate; to the end, a checkmark.
+struct HistoryProgressBadge: View {
+    let progress: Double
+    var finished = false
+    var body: some View {
+        let value = min(max(progress, 0), 1)
+        HStack(spacing: 4) {
+            if finished {
+                Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy))
+            } else {
+                ZStack {
+                    Circle().stroke(.white.opacity(0.3), lineWidth: 2)
+                    Circle().trim(from: 0, to: max(value, 0.03))
+                        .stroke(.white, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                .frame(width: 11, height: 11)
+                Text(value.formatted(.percent.precision(.fractionLength(0))))
+            }
+        }
+        .font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit()
+        .foregroundStyle(.white)
+        .padding(.horizontal, finished ? 5 : 6).frame(minWidth: 20, minHeight: 20)
+        .background(Capsule().fill(.black.opacity(0.55)))
+        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(finished ? L10n.text("Watched") : value.formatted(.percent.precision(.fractionLength(0))))
+    }
+}
+#endif

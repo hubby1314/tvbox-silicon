@@ -49,7 +49,14 @@ struct SitesView: View {
     @State private var healthFilter: SourceHealth.Status?
     #endif
     @State private var arranging = false
+    /// Whether `only` named a subscription when this page opened: a subscription's group id is its
+    /// address, while the pinned, built-in, Telegram and hidden groups share the page but have no
+    /// subscription entry, so only a subscription page may leave when its entry goes away (#4036).
+    @State private var onlyWasSubscription = false
     @State private var choosingHidden = false
+    /// Picking: the sources hidden when the page opened. One shown again from the card at the end of the list (#704)
+    /// is offered at once, not only after the page is opened again (#3051): `pickable` is the list from before.
+    @State private var hiddenWhenOpened: Set<String>?
     /// `SearchSourcesEditor`, beside the hidden sources (#1552).
     @State private var choosingSearched = false
     @State private var addingSubscription = false
@@ -71,12 +78,36 @@ struct SitesView: View {
     }
     private static let foldKey = "sources.foldedGroups"
     private static var savedFold: Set<String> { Set(UserDefaults.standard.stringArray(forKey: foldKey) ?? []) }
+    /// The sources two subscriptions carry under the same api, the later copies to hide (#4026): the first
+    /// keeps its page, pins and order, so nothing the viewer relies on disappears.
+    private var duplicateSources: [Site] {
+        guard let config = store.subscription else { return [] }
+        var seen = Set<String>()
+        var later: [Site] = []
+        for group in store.sourceGroups(includeHidden: false) {
+            for site in group.sites {
+                let api = site.api.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !api.isEmpty else { continue }
+                if seen.contains(api) { later.append(site) } else { seen.insert(api) }
+            }
+        }
+        return later
+    }
+
+    private func hideDuplicates() {
+        guard let config = store.subscription else { return }
+        store.hiddenSources.setHidden(duplicateSources, origin: config.origin, hidden: true)
+    }
+
     var body: some View {
         Group {
             if let config = store.subscription {
                 let all = store.sourceGroups(includeHidden: false)
                 let hiddenCount = all.first { $0.kind == .hidden }?.sites.count ?? 0
-                let groups = all.filtered(by: query).limited(to: pick == nil ? nil : Set(pickable.map(\.key)))
+                let groups = all.filtered(by: query)
+                    .limited(to: pick == nil ? nil : Set(pickable.map(\.key)).union(hiddenWhenOpened ?? []))
+                    // Sources still hidden stay out of a picker, as before.
+                    .filter { pick == nil || $0.kind != .hidden }
                     .filter { only == nil || $0.id == only }
                 let sites = store.orderedSites(config)
                 ScrollViewReader { proxy in
@@ -151,7 +182,10 @@ struct SitesView: View {
                 #endif
                 // Picking opens on the current choice rather than the top of a long page.
                 .defaultFocus($focusedSite, picked)
-                .onAppear { if pick != nil, let picked { proxy.scrollTo(picked, anchor: .center) } }
+                .onAppear {
+                    if pick != nil, hiddenWhenOpened == nil { hiddenWhenOpened = Set(all.first { $0.kind == .hidden }?.sites.map(\.key) ?? []) }
+                    if pick != nil, let picked { proxy.scrollTo(picked, anchor: .center) }
+                }
                 #if os(iOS)
                 .sensoryFeedback(.selection, trigger: swipes)
                 #endif
@@ -224,6 +258,15 @@ struct SitesView: View {
                             .accessibilityIdentifier("sources.edit.searched")
                         Button { arranging = true } label: { Label(L10n.text("Custom Search Order"), systemImage: "arrow.up.arrow.down") }
                             .accessibilityIdentifier("sources.edit.order")
+                        // Many subscriptions carry the same source under different names; the duplicates are offered
+                        // for hiding at once (#4026).
+                        if !duplicateSources.isEmpty {
+                            Divider()
+                            Button { hideDuplicates() } label: {
+                                Label(L10n.text("Hide Duplicate Sources (%lld)", duplicateSources.count), systemImage: "square.on.square.slash")
+                            }
+                            .accessibilityIdentifier("sources.edit.duplicates")
+                        }
                     } label: { Text(L10n.text("Edit")) }
                     .accessibilityIdentifier("sources.edit")
                 }
@@ -238,6 +281,21 @@ struct SitesView: View {
         }
         .onChange(of: store.section) { _, new in
             if new != .sites { prepared = false }
+        }
+        .onChange(of: store.subscriptions) { _, _ in
+            // The subscription behind this page was switched off or removed (#4036): its group is
+            // gone, so the page underneath the subscription detail would come back blank, titled
+            // "Sources". Leave for the library instead. Guarded on the entry, not on the group:
+            // an enabled subscription that has not loaded yet has no group either, and must stay.
+            if let only, onlyWasSubscription, store.subscriptions.first(where: { $0.address == only })?.enabled != true {
+                dismiss()
+            }
+        }
+        .onAppear {
+            if let only { onlyWasSubscription = store.subscriptions.contains { $0.address == only } }
+            if let only, onlyWasSubscription, store.subscriptions.first(where: { $0.address == only })?.enabled != true {
+                dismiss()
+            }
         }
         .onChange(of: query) { _, new in
             if new.isEmpty { searchFold = [] }
@@ -919,24 +977,31 @@ struct SourceHealthSummary: View {
         .fixedSize()
     }
 
-    /// The phone's layout, and a narrow window's: the total and Check All, then the bar, the counts and the
-    /// not-responding link under it.
+    /// The phone's layout, and a narrow window's: the total, then the bar and the counts, and at the foot the
+    /// not-responding link with Check All across from it, as the wide layout pairs them at the end of its row.
     private func stacked(_ counts: [(SourceHealth.Status, Int)], checked: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                total
-                Spacer(minLength: 8)
-                checkButton
-            }
             if checked {
+                total
                 bar(counts)
                 // Each count's capsule reaches past its text; the row moves out by as much, so the text lines up above.
                 FlowLayout(spacing: 2) {
                     ForEach(counts, id: \.0) { kind, count in countButton(kind, count) }
                 }
                 .padding(.horizontal, -8)
+                HStack(alignment: .center, spacing: 8) {
+                    notResponding
+                    Spacer(minLength: 8)
+                    checkButton
+                }
+            } else {
+                // Nothing checked yet: Check All beside the total, centred on it, instead of alone on a row of its own.
+                HStack(alignment: .center, spacing: 8) {
+                    total
+                    Spacer(minLength: 8)
+                    checkButton
+                }
             }
-            notResponding
         }
     }
 
@@ -2082,6 +2147,11 @@ struct SiteView: View {
                     await browser.loadCategories(client: client)
                 } else if initialQuery.isEmpty {
                     await home()
+                    // With categories pinned the page opens the first pin, not the home.
+                    if folder == nil, let pin = store.pinnedTabs.firstPinned(orderedCategories, scope: categoryPinScope, id: \.id) {
+                        let filters = CategoryFilter.initialChoices(pin.filters)
+                        await browser.load(.list(category: pin.id, query: "", page: 1, filters: filters), client: client)
+                    }
                     #if DEBUG
                     // `-qaCategory <type id>` opens that category with its opening filters, as a tap does, for screenshots.
                     if let category = UserDefaults.standard.string(forKey: "qaCategory") {
@@ -2117,8 +2187,14 @@ struct SiteView: View {
         !showsBilibiliTVSpace
         #endif
     }
+    /// The categories with the viewer's pinned ones first, in pin order; the rest keep the source's order.
+    private var categoryPinScope: String { PinnedTabs.scope(site: site, origin: origin) }
+    private var orderedCategories: [TVCore.Category] {
+        store.pinnedTabs.arrange(browser.categories.filter { !($0.isRecommendations && browser.hasRecommendations) },
+                                 scope: categoryPinScope, id: \.id)
+    }
     private var categoryBar: some View {
-        ChipRow {
+        ChipRow(scrollTo: browser.query.isEmpty ? browser.category : nil) {
             GlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
                     if browser.hasRecommendations {
@@ -2127,11 +2203,22 @@ struct SiteView: View {
                     // The source's own "推荐" category beside the chip above would be a second chip with the same name
                     // (#2209). Without home videos there is no chip above, and the source's category stays: the page
                     // opens on it.
-                    ForEach(browser.categories.filter { !($0.isRecommendations && browser.hasRecommendations) }) { item in
-                        Chip(title: item.name, selected: browser.query.isEmpty && browser.category == item.id) {
+                    ForEach(orderedCategories) { item in
+                        let pinned = store.pinnedTabs.contains(scope: categoryPinScope, id: item.id)
+                        Chip(title: item.name, selected: browser.query.isEmpty && browser.category == item.id, symbol: pinned ? "pin.fill" : nil) {
                             query = ""
                             let filters = CategoryFilter.initialChoices(item.filters)
                             startRequest { await browser.load(.list(category: item.id, query: "", page: 1, filters: filters), client: client) }
+                        }
+                        .id(item.id)
+                        .pinTabMenu(pinned: pinned) {
+                            store.pinnedTabs.toggle(scope: categoryPinScope, id: item.id)
+                            // Pinning selects the tab too: the strip scrolls its new front spot into view.
+                            if !pinned {
+                                query = ""
+                                let filters = CategoryFilter.initialChoices(item.filters)
+                                startRequest { await browser.load(.list(category: item.id, query: "", page: 1, filters: filters), client: client) }
+                            }
                         }
                     }
                 }
@@ -2928,8 +3015,8 @@ struct VideoDetailView: View {
     @State private var playerSession: PlaybackSession?
     /// Settings › Playback: a video of one episode plays as its page opens (#885), and a video started on its page goes
     /// Full Screen at once (#1065).
-    @AppStorage(WatchPage.autoPlayKey) private var autoPlays = true
-    @AppStorage(WatchPage.fullScreenKey) private var startsFullScreen = false
+    @StoredSetting(WatchPage.autoPlayKey) private var autoPlays = true
+    @StoredSetting(WatchPage.fullScreenKey) private var startsFullScreen = false
     /// iPad's Play Automatically started this page's video already: coming back to the page doesn't start it again.
     @State private var autoPlayed = false
     /// Playback began on the page with Start in Full Screen on: Full Screen once the picture shows.
@@ -3507,27 +3594,10 @@ struct VideoDetailView: View {
         // Typing a Douban link with the Siri Remote isn't worth a button on every Apple TV page; a match made on the
         // iPhone, iPad or Mac is per device, and a source's own Douban ID works everywhere.
         #if !os(tvOS)
-        if showsDoubanMatch {
+        if let detail, doubanApplies(detail) {
             Button { editingDouban = true } label: { Label(L10n.text("Match Douban Title"), systemImage: "link") }
-                .buttonStyle(.plain).font(.subheadline).foregroundStyle(.secondary)
                 .accessibilityIdentifier("detail.douban.match")
         }
-        #endif
-    }
-    /// The manual Douban matcher under the title (#3619). Every page had it, and on most it changed nothing: the
-    /// lookups had already found the work, or Douban has no score for it yet. It shows only once they are done and found
-    /// no work, and to change a match the viewer made; with TMDB's details it sits in their footer instead.
-    private var showsDoubanMatch: Bool {
-        guard let detail, doubanApplies(detail), tmdb.details == nil, ![.idle, .looking].contains(tmdb.phase) else { return false }
-        return doubanRating == nil || DoubanRating.chosenSubject(for: doubanKey) != nil
-    }
-    /// The footer's way to the Douban matcher, where the page offers it (not on Apple TV: see `tmdbStatus`).
-    private var doubanMatchAction: (() -> Void)? {
-        #if os(tvOS)
-        nil
-        #else
-        guard let detail, doubanApplies(detail) else { return nil }
-        return { editingDouban = true }
         #endif
     }
     /// Douban rates films and series, not the short dramas, uploads and music TMDB's lookup skips.
@@ -3585,7 +3655,7 @@ struct VideoDetailView: View {
                 if let related = details.recommendations, !related.isEmpty {
                     TMDBRelatedRow(titles: related)
                 }
-                TMDBFooter(lookup: tmdb, title: currentVideo().name, matchDouban: doubanMatchAction)
+                TMDBFooter(lookup: tmdb, title: currentVideo().name)
             }
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
@@ -4164,12 +4234,12 @@ struct VideoDetailView: View {
     @ViewBuilder private func ownDriveSignInView(_ drive: CloudProvider) -> some View {
         #if os(iOS)
         if let service = WebSignIn(rawValue: drive.rawValue) {
-            WebSignInView(service: service, signedIn: { retryAfterSignIn() }) { CloudQRLoginView(drive: drive.qrDrive, signedIn: { retryAfterSignIn() }) }
+            WebSignInView(service: service, signedIn: { retryAfterSignIn() }) { CloudCodeSignIn(provider: drive, signedIn: { retryAfterSignIn() }) }
         } else {
-            CloudQRLoginView(drive: drive.qrDrive, signedIn: { retryAfterSignIn() })
+            CloudCodeSignIn(provider: drive, signedIn: { retryAfterSignIn() })
         }
         #else
-        CloudQRLoginView(drive: drive.qrDrive, signedIn: { retryAfterSignIn() })
+        CloudCodeSignIn(provider: drive, signedIn: { retryAfterSignIn() })
         #endif
     }
     /// A drive whose own sign-in has expired, from a plugin's error, or nil. Only messages that name a drive and say
@@ -4302,6 +4372,7 @@ struct VideoDetailView: View {
             // inner display hands playback over to the full-screen cover instead (#1967, #1528, #2103).
             if !unfolded, watchChannel != nil { store.playing = nil }
             store.watchPageScopes.subtract(watchScopes)
+            store.watchPageScopes.subtract(store.switchedSourceScopes.filter { watchScopes.contains($0.value) }.map(\.key))
             if fullScreen {
                 fullScreen = false
                 if unfolded { PlayerOrientation.release(forcePortrait: false) } else { PlayerOrientation.set(landscape: false) }
@@ -4540,7 +4611,11 @@ extension VideoDetailView {
         #if os(iOS)
         guard !store.fullScreenPlayerPresented else { return nil }
         #endif
-        return store.playing.flatMap { watchScopes.contains($0.historyContext?.id ?? "") ? $0 : nil }
+        // Its own episodes, or the same title switched to another source in its player (#3981).
+        return store.playing.flatMap { channel in
+            let scope = channel.historyContext?.id ?? ""
+            return watchScopes.contains(scope) || watchScopes.contains(store.switchedSourceScopes[scope] ?? "") ? channel : nil
+        }
     }
     /// The episode playing, else the one watched last: marked in the list, which scrolls to it.
     private var currentEpisodeID: Episode.ID? {
@@ -4552,7 +4627,12 @@ extension VideoDetailView {
     /// A video with one episode has no row on the watch page (its only episode is the video); several lines still show
     /// to choose from. On Discover's title page the row is the only way to play, so it always shows, under a heading
     /// with Change Source.
-    @ViewBuilder private var watchEpisodes: some View {
+    /// Boxed: the section's type is deep (two layouts of its heading in `ViewThatFits`), and inside the page's own type it
+    /// overflowed the iPhone's 1 MB main-thread stack in a Debug build while Swift built the type's metadata, the moment
+    /// a title page opened (the simulator's stack is 8 MB). See #3849 for the player's.
+    private var watchEpisodes: AnyView { AnyView(watchEpisodesContent) }
+
+    @ViewBuilder private var watchEpisodesContent: some View {
         if let detail {
             if detail.episodes.isEmpty {
                 if let embed { embeddedHeading(embed) }
@@ -4564,34 +4644,23 @@ extension VideoDetailView {
                 let stills = watchStills(items)
                 VStack(alignment: .leading, spacing: 12) {
                     if items.count > 1 || embed != nil {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            // Keep the heading and count on one line when the source or line name is long (#1260).
-                            Text(L10n.text("Episodes")).font(episodesFont).lineLimit(1).layoutPriority(1)
-                            Text("\(items.count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
-                            if items.count > 1 { episodeOrderButton.glassOrFill(.regular.interactive(), Color.clear, in: Circle()) }
-                            Spacer(minLength: 8)
-                            if let embed {
-                                changeSourceButton(embed)
-                            } else {
-                                singleLineName
+                        let all = items.count > (compact ? 5 : 2)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                episodesHeading(items)
+                                Spacer(minLength: 8)
+                                episodesSourceControls(items)
+                                if all { allEpisodesButton }
                             }
-                            if let seasonControl = embed?.seasonControl {
-                                seasonControl
-                            } else if SeasonsButton.offered(for: video, episodes: items.count, site: client.site) {
-                                SeasonsButton(video: video, client: client, capsule: true, appColorScheme: embed?.appColorScheme)
-                            }
-                            if items.count > (compact ? 5 : 2) {
-                                Button { episodePage = nil; showsAllEpisodes = true } label: {
-                                    // On one line, like Seasons beside it: it wrapped to 全/部 beside a line's name (#1260).
-                                    HStack(spacing: 3) { Text(L10n.text("All")); Image(systemName: "chevron.right").font(.caption.weight(.semibold)) }
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                        .lineLimit(1).fixedSize()
-                                        .padding(.horizontal, 12).frame(minHeight: 32)
-                                        .glassOrFill(.regular.interactive(), Color.clear, in: Capsule())
-                                        .frame(minHeight: 44).contentShape(Rectangle())
+                            // Too wide for one line (a long season or source name, a large text size): the line ran off
+                            // the screen's edge. The source and season then sit on a line of their own under the heading.
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    episodesHeading(items)
+                                    Spacer(minLength: 8)
+                                    if all { allEpisodesButton }
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("watch.allEpisodes")
+                                HStack(spacing: 8) { episodesSourceControls(items) }
                             }
                         }
                         if embed != nil { embeddedSource }
@@ -4608,6 +4677,41 @@ extension VideoDetailView {
                 }
             }
         }
+    }
+
+    /// 选集, the count and the order: kept on one line when the source or line name is long (#1260).
+    @ViewBuilder private func episodesHeading(_ items: [Episode]) -> some View {
+        Text(L10n.text("Episodes")).font(episodesFont).lineLimit(1).layoutPriority(1)
+        Text("\(items.count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
+        if items.count > 1 { episodeOrderButton.glassOrFill(.regular.interactive(), Color.clear, in: Circle()) }
+    }
+
+    /// Change Source on Discover's title page (else the only line's name), and the seasons.
+    @ViewBuilder private func episodesSourceControls(_ items: [Episode]) -> some View {
+        if let embed {
+            changeSourceButton(embed)
+        } else {
+            singleLineName
+        }
+        if let seasonControl = embed?.seasonControl {
+            seasonControl
+        } else if SeasonsButton.offered(for: video, episodes: items.count, site: client.site) {
+            SeasonsButton(video: video, client: client, capsule: true, appColorScheme: embed?.appColorScheme)
+        }
+    }
+
+    private var allEpisodesButton: some View {
+        Button { episodePage = nil; showsAllEpisodes = true } label: {
+            // On one line, like Seasons beside it: it wrapped to 全/部 beside a line's name (#1260).
+            HStack(spacing: 3) { Text(L10n.text("All")); Image(systemName: "chevron.right").font(.caption.weight(.semibold)) }
+                .font(.subheadline).foregroundStyle(.secondary)
+                .lineLimit(1).fixedSize()
+                .padding(.horizontal, 12).frame(minHeight: 32)
+                .glassOrFill(.regular.interactive(), Color.clear, in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("watch.allEpisodes")
     }
 
     /// The row itself, edge to edge. On the Mac, whose mouse wheel doesn't scroll sideways, a `ScrollStrip` with arrows.
@@ -4647,16 +4751,26 @@ extension VideoDetailView {
     }
 
     /// The heading while the details load or when they failed or have no episodes: Change Source stays in reach.
-    private func embeddedHeading(_ embed: DetailEmbed) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(L10n.text("Episodes")).font(episodesFont).lineLimit(1)
-                Spacer(minLength: 8)
-                changeSourceButton(embed)
-                embed.seasonControl
+    private func embeddedHeading(_ embed: DetailEmbed) -> AnyView {
+        AnyView(VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(L10n.text("Episodes")).font(episodesFont).lineLimit(1)
+                    Spacer(minLength: 8)
+                    changeSourceButton(embed)
+                    embed.seasonControl
+                }
+                // A long season or source name ran off the screen's edge: they go on a line of their own.
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.text("Episodes")).font(episodesFont).lineLimit(1)
+                    HStack(spacing: 8) {
+                        changeSourceButton(embed)
+                        embed.seasonControl
+                    }
+                }
             }
             embeddedSource
-        }
+        })
     }
 
     /// The only line's name (a drive such as 夸克 or 百度, usually), as the title page shows it: with several the strip
@@ -4773,7 +4887,9 @@ extension VideoDetailView {
         .id(episode.id)
         .accessibilityAddTraits(current ? .isSelected : [])
         .contextMenu {
-            if episodeLabels[episode.id] != nil { Text(episode.name) }
+            // The full name: the card shows a short label, or cuts a long name to one line, and in the All sheet too,
+            // so a long drive filename had no place it could be read whole (#1721, #2907).
+            if episodeLabels[episode.id] != nil || !compact { Text(episode.name) }
             WatchedMenuButtons(context: historyContext(episode), lastEpisode: isLastEpisode(episode))
             chooseQualityButton(episode)
             if saved == nil || saved?.status == .failed {
@@ -6264,8 +6380,9 @@ struct SeasonsButton: View {
     }
 }
 
-/// The seasons found on the source, this one checked. One search when it opens, and one more for the next season by
-/// its own name when the first didn't bring it: some sources answer with only a few titles.
+/// The seasons found on the source, this one checked. One search when it opens, one more for the next season by its
+/// own name when the first didn't bring it, and one for each season below this one the answers skipped: some sources
+/// answer with only a few titles (#1627).
 private struct SeasonsSheet: View {
     let video: Video
     let client: CatalogClient
@@ -6363,6 +6480,25 @@ private struct SeasonsSheet: View {
                let query = own.season == nil ? own.core + "第二季" : SeasonTitles.renamed(video.name, season: next),
                let more = try? await client.list(category: nil, query: query, page: 1).videos {
                 results += more
+                seasons = SeasonTitles.seasons(of: video, among: results)
+            }
+            // A source answering with only its first few seasons skips those between them and this one (#1627):
+            // each missing season is looked up by its own name, three at a time.
+            let queries = SeasonTitles.gaps(in: seasons).compactMap { SeasonTitles.renamed(video.name, season: $0) }
+            if !queries.isEmpty, !Task.isCancelled {
+                let client = client
+                results += await withTaskGroup(of: [Video].self) { group in
+                    var pending = queries.makeIterator()
+                    var found: [Video] = []
+                    for _ in 0..<3 {
+                        if let query = pending.next() { group.addTask { (try? await client.list(category: nil, query: query, page: 1).videos) ?? [] } }
+                    }
+                    while let videos = await group.next() {
+                        found += videos
+                        if let query = pending.next() { group.addTask { (try? await client.list(category: nil, query: query, page: 1).videos) ?? [] } }
+                    }
+                    return found
+                }
                 seasons = SeasonTitles.seasons(of: video, among: results)
             }
             guard !Task.isCancelled else { return }

@@ -73,9 +73,43 @@ def recorded_failure():
     return last_failure if _shared else getattr(_thread, 'failure', None)
 
 
+# iOS and tvOS: the HTTP proxy set in Settings > Wi-Fi, {host, port, exceptions} from EmbeddedPythonHost on every
+# request. CPython reads the system proxy only on macOS (_scproxy), so without it requests went direct and failed
+# ("HTTP 0") on networks that reach a site only through that proxy. A VPN-style proxy app needs nothing: iOS routes
+# Python's sockets through it. Loopback, LAN and the proxy's exceptions stay direct, like EmbeddedNodeHost's agents.
+system_proxy = None
+_DIRECT = re.compile(r'^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fe80:)')
+
+
+def use_system_proxy(value):
+    global system_proxy
+    try:
+        host, port = str(value['host']), int(value['port'])
+    except (KeyError, TypeError, ValueError):
+        system_proxy = None
+        return
+    exceptions = tuple(str(rule).lower() for rule in value.get('exceptions') or ())
+    system_proxy = ('http://' + ('[' + host + ']' if ':' in host else host) + ':' + str(port), exceptions) if host else None
+
+
+def with_system_proxy(url, proxies):
+    """A request's proxies: the spider's own for the URL's scheme, else the system proxy unless the host is direct."""
+    if not system_proxy:
+        return proxies
+    parts = urlsplit(url)
+    host = (parts.hostname or '').lower()
+    if not host or (proxies or {}).get(parts.scheme) or (proxies or {}).get('all') or host == 'localhost' \
+            or host.endswith('.local') or _DIRECT.match(host) \
+            or any(host.endswith(rule[1:]) if rule.startswith('*.') else host == rule for rule in system_proxy[1]):
+        return proxies
+    return {**(proxies or {}), parts.scheme: system_proxy[0]}
+
+
 def send(session, prepared, **options):
-    """Record the last upstream failure, and bound waits."""
+    """Record the last upstream failure, bound waits, and use the system proxy."""
     host = urlsplit(prepared.url).netloc
+    if system_proxy:
+        options['proxies'] = with_system_proxy(prepared.url, options.get('proxies'))
     # In an embedded request, the call also ends when the app gives up on the request (cancellation.py).
     scope = cancellation.current()
     if scope:
@@ -322,6 +356,8 @@ class Session:
         self.runtime = base._Runtime()
         self.runtime.cache_file = os.path.join(self.profile, 'cache.json')
         self.runtime.load_module = self.load_dependency
+        self.runtime.site_key = str(request.get('key') or '')
+        self.modules = {}  # this source's loadModule/getDependence modules
         if process_wide:
             base._runtime = self.runtime  # also for spiders the host never sees created
         self.server = None
@@ -334,9 +370,13 @@ class Session:
             raise
 
     def load_dependency(self, name):
-        """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile."""
-        if name in sys.modules:
-            return sys.modules[name]
+        """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile. Each source loads its own:
+        one interpreter runs many sources on iOS and tvOS."""
+        module = self.modules.get(name)
+        if module is not None:
+            return module
+        if name in sys.modules and not hasattr(sys.modules[name], '__tvbox_source__'):
+            return sys.modules[name]  # a bundled library
         if not re.fullmatch(r'[\w.-]{1,80}', name):
             raise ValueError('Invalid module name: ' + name)
         folder = os.path.join(self.profile, 'modules')
@@ -348,7 +388,9 @@ class Session:
             response.raise_for_status()
             with open(path, 'wb') as stream:
                 stream.write(response.content)
-        return load_source(name, path)
+        module = self.modules[name] = load_source(name, path)
+        module.__tvbox_source__ = self.request['api']
+        return module
 
     def start_proxy(self):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), type('SourceProxyHandler', (ProxyHandler,), {'session': self}))
@@ -369,6 +411,12 @@ class Session:
             spider_class = type(spider_class.__name__, (spider_class, base.Spider), {'__module__': spider_class.__module__})
         instance = spider_class()
         instance._tvbox_runtime = self.runtime
+        # FongMi's runtime names the site and its runtime before init(); spiders must not depend on the runtime's insides.
+        # An older spider's own siteKey or runtime stays.
+        if 'siteKey' not in vars(instance) and all('siteKey' not in vars(cls) for cls in type(instance).__mro__ if cls is not base.Spider):
+            instance.siteKey = self.runtime.site_key
+        if not hasattr(instance, 'runtime'):
+            instance.runtime = self.runtime
         extension = request.get('ext') or ''
         if not extension:
             extension = dict(parse_qsl(urlsplit(request['api']).query)).get('extend', '')
@@ -471,6 +519,7 @@ def handle(text):
             return '{}'
         if request.get('command'):
             return '{}'
+        use_system_proxy(request.get('proxy'))
         try:
             timeout = min(140, max(.05, float(request.get('timeoutSeconds', 140))))
         except (TypeError, ValueError):

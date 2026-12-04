@@ -184,11 +184,34 @@ enum QALaunch {
                 }
             }
         }
+        // `-qaFakeHistory 1` records three made-up titles at the end, two thirds and a quarter, without a source, for
+        // Continue Watching's covers.
+        if UserDefaults.standard.bool(forKey: "qaFakeHistory") {
+            let origin = URL(string: "https://qa.invalid/sub.json")!
+            for (index, fraction) in [1.0, 0.64, 0.27].enumerated() {
+                let context = PlaybackHistoryContext(origin: origin, sourceKey: "qa", sourceName: "QA", videoID: "qa\(index)",
+                                                     videoName: ["Northern Lights", "Harbor Days", "The Long Road"][index],
+                                                     poster: URL(string: "https://picsum.photos/seed/yingxia\(index)/800/450"),
+                                                     episodeID: "e1", episodeName: "Episode 1", episodeFlag: "qa")
+                store.playbackHistory.record(context, position: 1200 * fraction, duration: 1200, now: Date().addingTimeInterval(Double(-index * 60)))
+            }
+        }
         // `-qaWatchNowSources <key>,<key>` adds those sources' home rows to Watch Now, after the sections (#3808).
         if let keys = UserDefaults.standard.string(forKey: "qaWatchNowSources"), let config = store.subscription {
             for key in keys.split(separator: ",") {
                 guard let site = config.sites.first(where: { $0.key == key }), !store.watchNowLayout.contains(site, origin: config.origin) else { continue }
                 store.watchNowLayout.toggle(site, origin: config.origin, sections: HomeSection.rowIDs)
+            }
+        }
+        // `-qaSeedFavorites <source key>:<video id>,...` adds those videos to Favorites, for the Top Shelf's second row (#3686).
+        if let seeds = UserDefaults.standard.string(forKey: "qaSeedFavorites"), let config = store.subscription {
+            for seed in seeds.split(separator: ",") {
+                let parts = seed.split(separator: ":", maxSplits: 1).map(String.init)
+                guard parts.count == 2, let site = config.sites.first(where: { $0.key == parts[0] }) else { continue }
+                let client = CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL).applying(config)
+                guard let video = try? await client.detail(parts[1]) else { continue }
+                let item = FavoriteItem.video(FavoriteVideo(origin: config.origin, site: site, video: video))
+                if !store.favorites.contains(item) { store.favorites.toggle(item) }
             }
         }
         if let section { store.section = section }
@@ -421,6 +444,9 @@ enum QALaunch {
             QASheet { AListServerForm(server: AListServer(name: "", address: ""), saved: {}, linking: true) }
         } else if section == self.section, page == "subtitle-style" {
             SubtitleStyleView()
+        } else if section == self.section, page == "tag-style" {
+            // Settings › Playback › Video Tag Style (#3935).
+            PlaybackTagStyleView()
         } else if section == self.section, page == "danmaku-style" {
             DanmakuSettingsView()
         } else if section == self.section, page == "book-sources" {
@@ -602,14 +628,14 @@ enum QALaunch {
             case "cloud-login": CloudQRLoginView(drive: parts.dropFirst().first.flatMap(CloudDriveQRLogin.Drive.init(rawValue:)) ?? .quark) {}
             case "cloud-accounts": CloudDriveView()
             #if os(macOS)
-            // `-qaPage drive-sign-in:<quark|uc>`: the Mac's sign-in sheet on the drive's own page.
+            // `-qaPage drive-sign-in:<quark|uc|yun139>`: the Mac's sign-in sheet on the drive's own page.
             case "drive-sign-in":
                 if let provider = parts.dropFirst().first.flatMap(CloudProvider.init(rawValue:)), provider.signsInOnWeb {
                     QASheet { CloudLoginView(provider: provider) { _, _ in } }
                 }
             #endif
             #if os(iOS)
-            // `-qaPage web-sign-in:<bilibili|quark|uc|baidu|aliyun>`: the service's sign-in sheet; with
+            // `-qaPage web-sign-in:<bilibili|quark|uc|baidu|aliyun|yun139>`: the service's sign-in sheet; with
             // `-qaShowCode 1` it opens on the code for another phone.
             case "web-sign-in":
                 if let service = parts.dropFirst().first.flatMap(WebSignIn.init(rawValue:)) {
@@ -644,7 +670,7 @@ enum QALaunch {
     static func overrides(_ section: AppSection) -> Bool {
         guard section == self.section, let page else { return false }
         if page.hasPrefix("backup") || page.hasPrefix("subscriptions-") { return true }
-        return ["site", "setting", "detail", "open-detail", "channels", "runtime", "subscription", "novel-list", "arrange-subscriptions", "logs", "feedback", "telegram", "cache", "playback", "privacy", "app-lock", "licenses", "app-icon", "color-theme", "appearance", "profiles", "account", "pro-testflight", "points", "trakt", "cloud-login", "cloud-accounts", "subtitle-style", "danmaku-style", "book-sources", "drive-sign-in", "bilibili-account", "douyin-account", "douyin-login", "douyin-handoff", "bilibili-live", "live", "danmaku-list", "danmaku-settings", "danmaku-panel", "web-sign-in", "plugin-sign-in", "catpaw-sign-in", "config-center", "folder", "files-title", "alist-add", "plex-link", "up", "comments", "chapters", "live-plugins", "live-plugin", "live-plugin-sign-in", "live-plugin-qr", "lan-add", "add-source", "watchnow-edit"].contains(page.split(separator: ":").first.map(String.init) ?? "")
+        return ["site", "setting", "detail", "open-detail", "channels", "runtime", "subscription", "novel-list", "arrange-subscriptions", "logs", "feedback", "telegram", "cache", "playback", "privacy", "app-lock", "licenses", "app-icon", "color-theme", "appearance", "profiles", "account", "pro-testflight", "points", "trakt", "cloud-login", "cloud-accounts", "subtitle-style", "tag-style", "danmaku-style", "book-sources", "drive-sign-in", "bilibili-account", "douyin-account", "douyin-login", "douyin-handoff", "bilibili-live", "live", "danmaku-list", "danmaku-settings", "danmaku-panel", "web-sign-in", "plugin-sign-in", "catpaw-sign-in", "config-center", "folder", "files-title", "alist-add", "plex-link", "up", "comments", "chapters", "live-plugins", "live-plugin", "live-plugin-sign-in", "live-plugin-qr", "lan-add", "add-source", "watchnow-edit"].contains(page.split(separator: ":").first.map(String.init) ?? "")
     }
 }
 

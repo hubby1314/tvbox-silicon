@@ -7,8 +7,7 @@ import MediaPlayer
 /// The iPhone and iPad player. The picture plays in a layer of our own and every control is drawn here: AVKit's
 /// controls on iOS keep AirPlay and volume in a row of their own above anything laid over them and take no buttons
 /// of ours, so the title, our buttons, AirPlay and Picture in Picture couldn't share one row. Back and the title sit
-/// on the left of the top row, the buttons on the right, and the seek bar at the bottom. Play and skip are in the
-/// middle full screen on an upright iPhone and on iPad, else at the left of the seek bar's time (`transportInBar`).
+/// on the left of the top row, the buttons on the right, play and skip in the middle, and the seek bar at the bottom.
 struct MobilePlayerView: View {
     let channel: Channel
     let session: PlaybackSession
@@ -49,11 +48,11 @@ struct MobilePlayerView: View {
     /// Save Frame in the options (#1342).
     @State private var frames = FrameSaver()
     /// Fit, Fill or Stretch; kept for the next video, as other players do.
-    @AppStorage(VideoFill.key) private var videoFill = VideoFill.fit
+    @StoredSetting(VideoFill.key) private var videoFill = VideoFill.fit
     /// The time and battery in the full-screen controls (#996).
-    @AppStorage(PlayerStatusBadge.key) private var showsStatus = true
-    @AppStorage(BatteryPercentage.key) private var batteryPercentage = false
-    @AppStorage(SkipInterval.key) private var skipInterval = SkipInterval.standard
+    @StoredSetting(PlayerStatusBadge.key) private var showsStatus = true
+    @StoredSetting(BatteryPercentage.key) private var batteryPercentage = false
+    @StoredSetting(SkipInterval.key) private var skipInterval = SkipInterval.standard
     /// The speed picked for this title (#3813), which the session can change as an episode begins.
     private var speed: Float { session.chosenSpeed }
     @AppStorage(DanmakuArea.key) private var danmakuArea = DanmakuArea.standard
@@ -62,6 +61,8 @@ struct MobilePlayerView: View {
     @State private var showsSubtitleSettings = false
     @State private var showsSkip = false
     @State private var showsEpisodes = false
+    /// Change Source's list of the other sources (#3981).
+    @State private var showsSources = false
     @State private var showsChannels = false
     /// The player menus' structure, frozen when a menu opens: a track, quality or comment arriving while the
     /// menu is open rebuilds its list and throws the scroll back to the top (#2567, #2571). Cleared when the
@@ -121,12 +122,10 @@ struct MobilePlayerView: View {
     /// The seek bar's handle is held: the row above it, the middle buttons and the lock make way for the frame from
     /// that point (#1600), which reaches them on an iPhone held sideways.
     @State private var scrubbingBar = false
-    @AppStorage(SpeedBoost.key) private var holdSpeed = SpeedBoost.standard
+    @StoredSetting(SpeedBoost.key) private var holdSpeed = SpeedBoost.standard
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
     /// The full-screen top row's height, which the info panel keeps clear of while the controls show.
     @State private var topRowHeight: CGFloat = 44
-    /// The controls' width, for whether the watch page's seek bar row has room for the skip buttons (`barStep`).
-    @State private var controlsWidth: CGFloat = 0
     /// Double taps on a side skip (YouTube); the run's total shows on that side for a moment.
     @State private var taps = PictureTaps()
     @State private var skipped: (forward: Bool, total: Double)?
@@ -138,9 +137,9 @@ struct MobilePlayerView: View {
     /// How far the seek swipe had moved at its last step: each step adds its own distance at the speed it moved (#2580).
     @State private var swipeMoved: CGFloat = 0
     /// Sliding up or down: the brightness on the left, the volume on the right, from where the slide began.
-    @AppStorage(PictureLevel.key) private var slidesLevels = true
+    @StoredSetting(PictureLevel.key) private var slidesLevels = true
     /// What two taps do (#3360): play or pause as it starts (#1745), so the sides don't skip.
-    @AppStorage(PictureDoubleTap.key) private var doubleTapChoice = PictureDoubleTap.standard()
+    @StoredSetting(PictureDoubleTap.key) private var doubleTapChoice = PictureDoubleTap.standard()
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     /// The double tap's action here: Full Screen only where there is a page to go back to, Seek only with a timeline
     /// (not live TV); otherwise none, so a double tap never pauses unless Play/Pause is chosen (#3880).
@@ -151,18 +150,18 @@ struct MobilePlayerView: View {
     /// and not under VoiceOver, which can't reach the tap zones).
     private var tapsSkip: Bool { doubleTap == .seek && playingOn == nil && !pip.active && !voiceOver }
     /// Which buttons the controls show (#3358), and the Save Frame button across from the lock (#2182).
-    @AppStorage(PlayerButtons.airPlayKey) private var showsAirPlayButton = true
-    @AppStorage(PlayerButtons.pictureSizeKey) private var showsPictureSizeButton = true
-    @AppStorage(PlayerButtons.danmakuKey) private var showsDanmakuButton = true
-    @AppStorage(PlayerButtons.subtitlesKey) private var showsSubtitlesButton = true
-    @AppStorage(PlayerButtons.rotateKey) private var showsRotateButton = true
-    @AppStorage(PlayerButtons.saveFrameKey) private var showsSaveFrameButton = false
+    @StoredSetting(PlayerButtons.airPlayKey) private var showsAirPlayButton = true
+    @StoredSetting(PlayerButtons.pictureSizeKey) private var showsPictureSizeButton = true
+    @StoredSetting(PlayerButtons.danmakuKey) private var showsDanmakuButton = true
+    @StoredSetting(PlayerButtons.subtitlesKey) private var showsSubtitlesButton = true
+    @StoredSetting(PlayerButtons.rotateKey) private var showsRotateButton = true
+    @StoredSetting(PlayerButtons.saveFrameKey) private var showsSaveFrameButton = false
     /// Leaving the app keeps the sound playing instead of floating the picture (#2968).
-    @AppStorage(BackgroundSound.key) private var playsSoundInBackground = false
+    @StoredSetting(BackgroundSound.key) private var playsSoundInBackground = false
     /// The lock button's edge (#1922), the tags over the seek bar (#1534) and Picture in Picture (#1731), from Settings.
-    @AppStorage(LockButtonSide.key) private var lockSide = LockButtonSide.left.rawValue
-    @AppStorage(PlaybackTags.key) private var showsTags = true
-    @AppStorage(PictureInPicturePreference.key) private var allowsPictureInPicture = true
+    @StoredSetting(LockButtonSide.key) private var lockSide = LockButtonSide.left.rawValue
+    @StoredSetting(PlaybackTags.key) private var showsTags = true
+    @StoredSetting(PictureInPicturePreference.key) private var allowsPictureInPicture = true
     @State private var level: (volume: Bool, start: Double, value: Double)?
     @State private var leveling = false
     @State private var levelTask: Task<Void, Never>?
@@ -341,9 +340,8 @@ struct MobilePlayerView: View {
                                        action: keyboardAction))
         .subtitleImport(files: $importsSubtitleFile, address: $asksSubtitleAddress, search: $searchesSubtitles, subtitles: session.externalSubtitles, slot: subtitleSlot)
         .playerEpisodesSheet(isPresented: $showsEpisodes, channel: channel)
-        .playerChannelsPanel(isPresented: $showsChannels, channel: channel, session: session)
-        // The panel leaves the picture in view (#3817): the controls go, rather than staying over it as for a sheet.
-        .onChange(of: showsChannels) { _, open in if open { hideChrome() } }
+        .playerSourcesSheet(isPresented: $showsSources, channel: channel)
+        .playerChannelsSheet(isPresented: $showsChannels, channel: channel, session: session)
         .sheet(isPresented: $showsDanmakuList) {
             DanmakuListView(player: session.player, comments: session.danmaku) { showsDanmakuList = false }
                 .danmakuListPresentation().environment(store)
@@ -370,7 +368,7 @@ struct MobilePlayerView: View {
     /// under it, so the viewer came back to a bare picture. The same set the hardware keyboard treats as "something
     /// is presented" (`keyboardEnabled`).
     private var presentationOpen: Bool {
-        showsDanmakuList || showsDanmakuSettings || showsSubtitleSettings || showsSkip || showsEpisodes
+        showsDanmakuList || showsDanmakuSettings || showsSubtitleSettings || showsSkip || showsEpisodes || showsChannels
             || importsSubtitleFile || asksSubtitleAddress || searchesSubtitles
     }
 
@@ -867,33 +865,10 @@ struct MobilePlayerView: View {
                 }
             }
             .padding(inline ? 8 : 16)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { controlsWidth = $0 }
-            if showsTransport && !transportInBar {
-                centerRow.opacity(scrubbingBar ? 0 : 1).animation(.easeOut(duration: 0.15), value: scrubbingBar)
-            }
+            if showsTransport { centerRow.opacity(scrubbingBar ? 0 : 1).animation(.easeOut(duration: 0.15), value: scrubbingBar) }
         }
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
-    }
-
-    /// Play and skip at the left of the time instead of in the middle of the picture (#3755): on a watch page, where
-    /// the picture is a small strip, and on an iPhone held sideways, where the seek bar's row has room to spare. Round
-    /// buttons in the middle covered the picture whenever it was paused, which is when people look at it. An iPhone
-    /// held upright in full screen has its picture in a band, and an iPad a large one: those keep the middle row.
-    private var transportInBar: Bool { inline || verticalSizeClass == .compact }
-
-    /// The seconds the bar's skip buttons move, or nil to leave them out: two taps on a side already skip (#2061),
-    /// there is no timeline, or a narrow watch page has an hour-long time beside them (it would run under the buttons
-    /// on its right; two taps or the seek bar still skip).
-    private var barStep: Double? {
-        guard seekable && !tapsSkip else { return nil }
-        if inline && controlsWidth < 385 && clock.duration >= 3600 { return nil }
-        return SkipInterval.seconds(skipInterval)
-    }
-
-    private var transportButtons: some View {
-        PlayerTransportButtons(session: session, step: barStep, sought: sought)
-            .simultaneousGesture(TapGesture().onEnded { keepChrome() })
     }
 
     // MARK: Top row
@@ -1081,7 +1056,10 @@ struct MobilePlayerView: View {
         Menu {
             Group {
             // What the catalog's own ⋯ menu held, one button fewer (on a watch page the page has them).
-            if !inline { Section { CatalogPlaybackItems(channel: channel, session: session); PlayerChangeSourceButton(channel: channel, close: close) } }
+            // Change Source on a watch page too (#3981): it plays the other source in this player, which the page's own
+            // Change Source (Search's results) did not.
+            if !inline { Section { CatalogPlaybackItems(channel: channel, session: session); PlayerChangeSourceButton(channel: channel) { showsSources = true } } }
+            else { Section { PlayerChangeSourceButton(channel: channel) { showsSources = true } } }
             // The source's qualities too (原画, 代理…, #2371): the one playing under the title, so it is seen at a glance.
             if menuFreeze?.qualities ?? PlayerQualityItems.offered(channel, session) {
                 Menu {
@@ -1107,7 +1085,7 @@ struct MobilePlayerView: View {
             if menuFreeze?.audioChoices ?? (session.audioChoices.count > 1) {
                 Menu {
                     Picker(L10n.text("Audio"), selection: Binding(get: { session.audioChoice }, set: { if let id = $0 { session.chooseAudio(id) } })) {
-                        ForEach(session.audioChoices) { Text($0.name).tag(Optional($0.id)) }
+                        ForEach(session.audioChoices) { Text($0.label).tag(Optional($0.id)) }
                     }
                     .pickerStyle(.inline)
                 } label: { Label(L10n.text("Audio"), systemImage: "speaker.wave.2") }
@@ -1200,14 +1178,13 @@ struct MobilePlayerView: View {
         .simultaneousGesture(TapGesture().onEnded { freezeMenus() })
     }
 
-    private static let speeds: [Float] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4]
     private static func speedLabel(_ speed: Float) -> String {
         Double(speed).formatted(.number.precision(.fractionLength(0...2))) + "×"
     }
     /// The speeds, under a line saying so when the video can't play as fast as some of them (`PlaybackSession.speedLimit`).
     @ViewBuilder private var speedPicker: some View {
         let picker = Picker(L10n.text("Playback Speed"), selection: Binding(get: { speed }, set: { session.setSpeed($0) })) {
-            ForEach(Self.speeds, id: \.self) { Text(Self.speedLabel($0)).tag($0) }
+            ForEach(PlaybackSpeed.menuSpeeds(), id: \.self) { Text(Self.speedLabel($0)).tag($0) }
         }
         .pickerStyle(.inline)
         // A line of its own: iOS leaves out the titles of a menu's sections.
@@ -1218,29 +1195,27 @@ struct MobilePlayerView: View {
     // MARK: Middle and bottom
 
     /// The middle row: play/pause, with skip buttons beside it — unless two taps on a side already skip (#2061),
-    /// in which case the buttons would only duplicate the gesture. Full screen on an iPhone held upright and on iPad
-    /// only: elsewhere they sit by the time (`transportInBar`, #3755). On a phone a size down from the iPad's, so
-    /// they cover less of the band the picture is in.
+    /// in which case the buttons would only duplicate the gesture. Inline, at the top of a watch page, the skip
+    /// buttons were left out entirely (#3207): smaller ones, as the play button already shrinks there.
     private var centerRow: some View {
-        let phone = horizontalSizeClass == .compact
-        return HStack(spacing: phone ? 28 : 20) {
+        HStack(spacing: 20) {
             if seekable && !tapsSkip {
                 let step = SkipInterval.seconds(skipInterval)
                 Button { session.skip(-step); sought() } label: { Image(systemName: SkipInterval.symbol(forward: false, seconds: step)) }
-                    .buttonStyle(PlayerCircleStyle(size: phone ? 46 : 52))
+                    .buttonStyle(PlayerCircleStyle(size: inline ? 40 : 52))
                     .accessibilityLabel(L10n.text("Back %@ seconds", String(Int(step))))
             }
             Button { session.togglePlayback() } label: {
                 // Swapped as the music player's is.
                 Image(systemName: session.paused ? "play.fill" : "pause.fill").contentTransition(.symbolEffect(.replace))
             }
-                .buttonStyle(PlayerCircleStyle(size: phone ? 60 : 68))
+                .buttonStyle(PlayerCircleStyle(size: inline ? 50 : 68))
                 .accessibilityLabel(L10n.text(session.paused ? "Play" : "Pause"))
                 .accessibilityIdentifier("player.playPause")
             if seekable && !tapsSkip {
                 let step = SkipInterval.seconds(skipInterval)
                 Button { session.skip(step); sought() } label: { Image(systemName: SkipInterval.symbol(forward: true, seconds: step)) }
-                    .buttonStyle(PlayerCircleStyle(size: phone ? 46 : 52))
+                    .buttonStyle(PlayerCircleStyle(size: inline ? 40 : 52))
                     .accessibilityLabel(L10n.text("Forward %@ seconds", String(Int(step))))
             }
         }
@@ -1266,16 +1241,7 @@ struct MobilePlayerView: View {
                 if grouped {
                     // One glass capsule, as the top row's buttons (`chromeGroup`).
                     HStack(spacing: 0) {
-                        // Play/pause beside the time too (#3331): the centre row's button is a long reach in
-                        // full screen. Not where play already sits by the time (`transportInBar`).
-                        if !transportInBar {
-                            Button { session.togglePlayback() } label: {
-                                Image(systemName: session.paused ? "play.fill" : "pause.fill").contentTransition(.symbolEffect(.replace))
-                            }
-                            .buttonStyle(PlayerCircleStyle(size: 36))
-                            .accessibilityLabel(L10n.text(session.paused ? "Play" : "Pause"))
-                            .accessibilityIdentifier("player.playPause.bottom")
-                        }
+                        // No play/pause here: the centre row has it, and a second one read as a duplicate.
                         if let previous {
                             Button { previous.go() } label: { Image(systemName: "backward.end.fill") }
                                 .buttonStyle(PlayerCircleStyle(size: 36))
@@ -1332,12 +1298,13 @@ struct MobilePlayerView: View {
         }
     }
 
-    /// The speed, by the seek bar: a tap lists them all, from a quarter to four times.
+    /// The speed, by the seek bar: a tap lists them all, from a quarter to four times. At normal speed it says "Speed"
+    /// (倍速), as video apps label it: a bare "1×" didn't read as a button, so 1.25× seemed missing (#3939).
     private var speedButton: some View {
         let playing = PlaybackSpeed.playable(speed, limit: session.speedLimit)
         return Menu { speedPicker } label: {
             HStack(spacing: 4) {
-                Text(Self.speedLabel(playing))
+                Text(playing == 1 && speed == 1 ? L10n.text("Speed") : Self.speedLabel(playing))
                 // Slower than chosen: the video can't play that fast (`PlaybackSession.speedLimit`).
                 if playing < speed { Text(Self.speedLabel(speed)).strikethrough().opacity(0.55) }
             }
@@ -1355,7 +1322,6 @@ struct MobilePlayerView: View {
     @ViewBuilder private var bottomRow: some View {
         if session.isLive {
             HStack {
-                if transportInBar && showsTransport { transportButtons }
                 Text(L10n.text("LIVE")).font(.caption.weight(.bold))
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(.red, in: Capsule())
@@ -1365,12 +1331,11 @@ struct MobilePlayerView: View {
         } else if session.hasTimeline {
             // Dragging holds the controls up itself (`hold`); a tap gesture here would compete with the scrubber's drag.
             SeekBar(clock: clock, moving: chromeVisible && !session.paused, hold: { if $0 { cancelPendingTap() }; scrubbingBar = $0; hold($0) }, sought: sought,
-                    marks: session.chapters.map(\.start), leading: transportInBar && showsTransport ? AnyView(transportButtons) : nil) { stepButtons }
+                    marks: session.chapters.map(\.start)) { stepButtons }
                 // Gone mid-drag (the next episode began): what made way for the frame comes back.
                 .onDisappear { scrubbingBar = false }
         } else {
             HStack {
-                if transportInBar && showsTransport { transportButtons }
                 Spacer(minLength: 0)
                 stepButtons
             }
@@ -1443,37 +1408,6 @@ private struct PlayerSubtitleDelayMenu: View {
                 Button(L10n.text("Reset")) { SubtitleDelay.save(0) }
             }
         } label: { Label(L10n.text("Subtitle Delay"), systemImage: "clock.arrow.2.circlepath") }
-    }
-}
-
-/// Play/pause between the skip buttons, in one glass capsule at the left of the seek bar's time (#3755), as video apps
-/// lay out a small player. 36-point circles, as the episode buttons on the time's right, each taking a 44-point touch.
-private struct PlayerTransportButtons: View {
-    let session: PlaybackSession
-    /// Seconds a skip button moves; nil leaves them out.
-    let step: Double?
-    let sought: () -> Void
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if let step {
-                Button { session.skip(-step); sought() } label: { Image(systemName: SkipInterval.symbol(forward: false, seconds: step)) }
-                    .buttonStyle(PlayerCircleStyle(size: 36, reach: 4))
-                    .accessibilityLabel(L10n.text("Back %@ seconds", String(Int(step))))
-            }
-            Button { session.togglePlayback() } label: {
-                Image(systemName: session.paused ? "play.fill" : "pause.fill").contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(PlayerCircleStyle(size: 36, reach: 4))
-            .accessibilityLabel(L10n.text(session.paused ? "Play" : "Pause"))
-            .accessibilityIdentifier("player.playPause")
-            if let step {
-                Button { session.skip(step); sought() } label: { Image(systemName: SkipInterval.symbol(forward: true, seconds: step)) }
-                    .buttonStyle(PlayerCircleStyle(size: 36, reach: 4))
-                    .accessibilityLabel(L10n.text("Forward %@ seconds", String(Int(step))))
-            }
-        }
-        .chromeGroup()
     }
 }
 
@@ -1622,8 +1556,6 @@ struct SeekBar<Accessory: View>: View {
     let sought: () -> Void
     /// Where the chapters start, in seconds: the handle ticks as it crosses one (#1600).
     var marks: [Double] = []
-    /// At the left of the time: play and skip, on an iPhone's watch page and held sideways (#3755).
-    var leading: AnyView? = nil
     /// At the right of the time: the episode buttons.
     @ViewBuilder let accessory: () -> Accessory
     /// Where a drag began: the position then and the finger's start. The handle moves by as much as the finger does
@@ -1634,8 +1566,6 @@ struct SeekBar<Accessory: View>: View {
     /// Counts the chapter starts and ends of the video the handle has reached, one tick each (`ScrubPreview.ticks`).
     @State private var ticks = 0
     @State private var width: CGFloat = 0
-    /// The leading buttons' width, which the time keeps clear of.
-    @State private var leadingWidth: CGFloat = 0
 
     var body: some View {
         // While it plays, as often as the handle moves (`frameInterval`); paused, held or hidden, only when the clock changes.
@@ -1647,12 +1577,6 @@ struct SeekBar<Accessory: View>: View {
         // scrubbing speed's label and the finger is there to scrub.
         .overlay(alignment: .topTrailing) {
             if drag == nil { accessory().frame(height: Self.timeRow).transition(.opacity) }
-        }
-        .overlay(alignment: .topLeading) {
-            if let leading, drag == nil {
-                leading.frame(height: Self.timeRow).transition(.opacity)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { leadingWidth = $0 }
-            }
         }
         .animation(.easeOut(duration: 0.15), value: drag == nil)
         .sensoryFeedback(.selection, trigger: fineness)
@@ -1685,8 +1609,6 @@ struct SeekBar<Accessory: View>: View {
             .padding(.horizontal, 10).padding(.vertical, 5)
             .glassSurface(.regular, in: Capsule())
             .frame(height: Self.timeRow)
-            // Where it was while scrubbing too, when the buttons beside it fade: a time jumping left read as a skip.
-            .padding(.leading, leading == nil ? 0 : leadingWidth + 8)
             .accessibilityHidden(true)
             ZStack(alignment: .leading) {
                 // The played part is an overlay, so it never sizes the bar: at the very end it is the bar's whole
@@ -1868,9 +1790,6 @@ private struct PlayerTopBar: SwiftUI.Layout {
 /// A round glass button of the given size, for play and skip in the middle of the picture.
 struct PlayerCircleStyle: ButtonStyle {
     var size: CGFloat
-    /// Points around the circle that take its taps too, with the layout unchanged: a 36-point button in the seek bar's
-    /// row still takes a 44-point touch.
-    var reach: CGFloat = 0
     @Environment(\.isEnabled) private var enabled
     @Environment(\.chromeGrouped) private var grouped
     func makeBody(configuration: Configuration) -> some View {
@@ -1879,9 +1798,7 @@ struct PlayerCircleStyle: ButtonStyle {
             .frame(width: size, height: size)
             // In a button group (`chromeGroup`) the group's capsule is the glass.
             .glassSurface(grouped ? .identity : .regular.interactive(), in: Circle())
-            .padding(reach)
-            .contentShape(reach > 0 ? AnyShape(Rectangle()) : AnyShape(Circle()))
-            .padding(-reach)
+            .contentShape(Circle())
             .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.38)
             // Gives under the finger, so a tap shows before the player answers.
             .scaleEffect(configuration.isPressed ? 0.9 : 1)
@@ -2127,7 +2044,7 @@ struct PlayerStatusBadge: View {
     /// In the buttons' glass capsule, or bare on the title's row.
     var grouped = true
     @State private var battery = PlayerBattery()
-    @AppStorage(BatteryPercentage.key) private var showsPercentage = false
+    @StoredSetting(BatteryPercentage.key) private var showsPercentage = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -2151,27 +2068,37 @@ struct PlayerStatusBadge: View {
 
 /// The status bar's battery: an outline filled to the level, green while charging and red when low.
 /// With the percentage on, the number sits inside the outline, as the status bar shows it (#3359). The outline keeps
-/// the battery's shape either way: a 44-point one holding "62%" looked stretched (#3902).
+/// the battery's shape either way: a 44-point one holding "62%" looked stretched (#3902). Charging also shows the
+/// status bar's bolt beside it (#3982), so it doesn't rest on the fill's colour alone.
 private struct BatteryGauge: View {
     let level: Double
     let charging: Bool
     var showsPercentage = false
     var body: some View {
         let fill: Color = charging ? .green : level <= 0.2 ? .red : .white
+        // Without a number inside, the outline was wider than the status bar's battery next to it (#4089).
+        // Keep the roomy outline only when it has to hold a percentage.
+        let width: CGFloat = showsPercentage ? 25 : 21
+        let height: CGFloat = showsPercentage ? 12 : 10
+        let inset: CGFloat = showsPercentage ? 2 : 1.5
         HStack(spacing: 1.5) {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
+            RoundedRectangle(cornerRadius: height / 3, style: .continuous)
                 .strokeBorder(.white.opacity(0.45), lineWidth: 1)
                 .overlay {
                     GeometryReader { box in
-                        let filled = max(2, (box.size.width - 4) * min(max(level, 0), 1))
+                        let filled = max(1.5, (box.size.width - inset * 2) * min(max(level, 0), 1))
                         RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(fill)
                             .frame(width: filled)
-                            .padding(2)
-                        if showsPercentage { percentage(through: filled + 2) }
+                            .padding(inset)
+                        if showsPercentage { percentage(through: filled + inset) }
                     }
                 }
-                .frame(width: 25, height: 12)
-            RoundedRectangle(cornerRadius: 1).fill(.white.opacity(0.45)).frame(width: 1.5, height: 4)
+                .frame(width: width, height: height)
+            RoundedRectangle(cornerRadius: 1).fill(.white.opacity(0.45)).frame(width: 1.5, height: height * 0.36)
+            if charging {
+                Image(systemName: "bolt.fill").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                    .padding(.leading, 1.5)
+            }
         }
         .accessibilityElement()
         .accessibilityLabel(L10n.text(charging ? "Battery, charging" : "Battery"))
@@ -2221,7 +2148,8 @@ private struct BatteryGauge: View {
         #if DEBUG
         // `-qaBattery 0.62`: that level, for screenshots on a simulator, which has no battery.
         if UserDefaults.standard.object(forKey: "qaBattery") != nil {
-            level = UserDefaults.standard.double(forKey: "qaBattery"); charging = false
+            // `-qaBatteryCharging 1`: charging, too.
+            level = UserDefaults.standard.double(forKey: "qaBattery"); charging = UserDefaults.standard.bool(forKey: "qaBatteryCharging")
             return
         }
         #endif
@@ -2256,7 +2184,10 @@ private struct BatteryGauge: View {
     @ObservationIgnored private let avKit = AVKitParts()
     /// Settings › Playback › Picture in Picture: off, leaving the app doesn't start it.
     @ObservationIgnored var startsWhenLeaving = PictureInPicturePreference.startsWhenLeaving() {
-        didSet { controller?.canStartPictureInPictureAutomaticallyFromInline = startsWhenLeaving }
+        didSet {
+            controller?.canStartPictureInPictureAutomaticallyFromInline = startsWhenLeaving
+            applyPreference()
+        }
     }
 
     override init() {
@@ -2281,13 +2212,32 @@ private struct BatteryGauge: View {
     }
 
     @objc nonisolated private func preferencesChanged() {
-        Task { @MainActor [weak self] in self?.startsWhenLeaving = PictureInPicturePreference.startsWhenLeaving() }
+        Task { @MainActor [weak self] in
+            self?.startsWhenLeaving = PictureInPicturePreference.startsWhenLeaving()
+            self?.applyPreference()
+        }
+    }
+
+    /// With Picture in Picture off in Settings the player holds no controller at all (#3948), so nothing can float the
+    /// window: the start flag was the only guard (#3368, #3554), and on build 78 leaving the app still started it for
+    /// a viewer who had turned it off. Turned on again, the layer on screen gets one; a window already floating is
+    /// left to finish.
+    private func applyPreference() {
+        if PictureInPicturePreference.isOn() {
+            if controller == nil, let layerView { attach(layerView) }
+        } else if let controller, !controller.isPictureInPictureActive {
+            controller.delegate = nil
+            observation = nil
+            self.controller = nil
+            possible = false
+        }
     }
 
     func attach(_ view: PlayerLayerUIView) {
         guard supported else { return }
         let layer = view.playerLayer
         if controller?.isPictureInPictureActive != true { layerView = view }
+        guard PictureInPicturePreference.isOn() || controller?.isPictureInPictureActive == true else { return applyPreference() }
         if let controller {
             // A new layer for the same player: Picture in Picture follows the one on screen.
             if controller.contentSource?.playerLayer !== layer, !controller.isPictureInPictureActive {

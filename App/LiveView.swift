@@ -9,6 +9,11 @@ struct LiveView: View {
     #endif
     /// The open profile's live searches, as Music keeps its own (#3864).
     @AppStorage("liveSearchHistory", store: Profiles.shared.currentDefaults) private var historyData = Data()
+    /// Play Last Channel (#3985): Live TV opens on the channel watched last.
+    @StoredSetting(LastLiveChannel.resumeKey) private var playsLastChannel = false
+    /// Play Last Channel ran when the tab first showed; coming back from a playlist or the player doesn't run it again.
+    @State private var resumedOnAppear = false
+    @State private var resuming = false
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// A search the viewer asked for (Return, or a past one picked): newest first in Recent Searches.
     private func remember(_ text: String) {
@@ -69,6 +74,9 @@ struct LiveView: View {
         }
         .screenBackdrop()
         .tabTitle(L10n.text("Live TV"))
+        // Each time Live TV is opened: the first time its page shows, and on coming back to its tab later.
+        .task { if !resumedOnAppear { resumedOnAppear = true; await resumeLastChannel() } }
+        .onChange(of: store.section) { _, section in if section == .live { Task { await resumeLastChannel() } } }
         #if !os(tvOS)
         .toolbar {
             // Hiding a platform, bringing one back, and adding or removing a playlist (#601, #837).
@@ -84,6 +92,40 @@ struct LiveView: View {
         .task { if UserDefaults.standard.bool(forKey: "qaEditLive") { try? await Task.sleep(for: .seconds(2)); editing = true } }
         #endif
         #endif
+    }
+}
+
+extension LiveView {
+    /// Plays the channel watched last, from its playlist as it loads now, so Previous/Next Channel and the channel list
+    /// work as if it had been picked there (#3985). Nothing when the switch is off, something already plays, the
+    /// playlist is gone or hidden, or the playlist no longer lists the channel. A playlist that can't be loaded right now
+    /// still gets its channel tried, alone.
+    private func resumeLastChannel() async {
+        guard playsLastChannel, !resuming, store.playing == nil,
+              let last = LastLiveChannel.load(from: Profiles.shared.currentDefaults),
+              let source = store.liveSources.first(where: { $0.id == last.source }) else { return }
+        resuming = true
+        defer { resuming = false }
+        var channel = last.channel, lineup = LiveLineup(title: source.name, channels: [last.channel]), guide: LiveGuide?
+        if let playlist = try? await HTTPClient().playlist(source) {
+            guard let found = last.match(in: playlist.channels) else { return }
+            channel = found
+            lineup = LiveLineup(title: source.name, channels: playlist.channels)
+            guide = LiveGuide.forPlaylist(source, named: playlist.guide, channels: playlist.channels, in: store)
+        }
+        guard !Task.isCancelled, store.playing == nil else { return }
+        store.watch(channel, in: lineup, guide: guide, source: source)
+    }
+}
+
+extension LiveGuide {
+    /// A playlist's guide as its channel list makes it: the address typed in, the subscription's or the playlist's own,
+    /// loading it now when it is an XMLTV file.
+    static func forPlaylist(_ source: LiveSource, named playlistGuide: String?, channels: [Channel], in store: Store) -> LiveGuide? {
+        guard let guide = LiveGuide(addresses: LiveGuide.addresses(for: source, playlist: playlistGuide, in: store),
+                                    context: GuideRequestContext(sourceID: source.id, origin: source.url, headers: source.headers)) else { return nil }
+        if case .xmltv = guide.address, !channels.isEmpty { Task { await guide.load(channels) } }
+        return guide
     }
 }
 
@@ -307,14 +349,21 @@ struct ChannelListView: View {
         .task(id: source.id) { if !loaded { await load() } }
         #endif
     }
+    private var groupPinScope: String { PinnedTabs.scope(kind: "live", owner: source.id) }
     private var filterBar: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ChipRow {
+            ChipRow(scrollTo: group) {
                 GlassGroup(spacing: 8) {
                     HStack(spacing: 8) {
                         Chip(title: L10n.text("All"), selected: group == nil) { group = nil }
-                        ForEach(groups, id: \.self) { value in
-                            Chip(title: value.isEmpty ? L10n.text("Ungrouped") : value, selected: group == value) { group = value }
+                        ForEach(store.pinnedTabs.arrange(groups, scope: groupPinScope, id: \.self), id: \.self) { value in
+                            let pinned = store.pinnedTabs.contains(scope: groupPinScope, id: value)
+                            Chip(title: value.isEmpty ? L10n.text("Ungrouped") : value, selected: group == value, symbol: pinned ? "pin.fill" : nil) { group = value }
+                                .id(value)
+                                .pinTabMenu(pinned: pinned) {
+                                    store.pinnedTabs.toggle(scope: groupPinScope, id: value)
+                                    if !pinned { group = value }
+                                }
                         }
                     }
                 }.padding(.vertical, 4)
@@ -324,7 +373,7 @@ struct ChannelListView: View {
         }
     }
     /// Plays a channel with the whole playlist to switch through in the player (#1010), and its guide (#802).
-    private func watch(_ channel: Channel) { store.watch(channel, in: LiveLineup(title: source.name, channels: channels), guide: guide) }
+    private func watch(_ channel: Channel) { store.watch(channel, in: LiveLineup(title: source.name, channels: channels), guide: guide, source: source) }
 
     /// Uses the guide the viewer typed in, the subscription names or the playlist names, and loads it if it's XMLTV.
     private func applyGuide() {
@@ -345,6 +394,8 @@ struct ChannelListView: View {
             let playlist = try await HTTPClient().playlist(source)
             channels = playlist.channels; playlistGuide = playlist.guide
             if let group, !groups.contains(group) { self.group = nil }
+            // With groups pinned the page opens the first pin, not All.
+            if group == nil { group = store.pinnedTabs.firstPinned(groups, scope: groupPinScope, id: \.self) }
             applyGuide()
         }
         catch is CancellationError { }
@@ -442,7 +493,7 @@ private struct TVChannelGuide: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
                         category(L10n.text("All"), value: nil)
-                        ForEach(groups, id: \.self) { value in
+                        ForEach(store.pinnedTabs.arrange(groups, scope: groupPinScope, id: \.self), id: \.self) { value in
                             category(value.isEmpty ? L10n.text("Ungrouped") : value, value: value)
                         }
                     }.padding(4)
@@ -524,14 +575,30 @@ private struct TVChannelGuide: View {
         }
     }
 
-    private func category(_ title: String, value: String?) -> some View {
-        Button { group = value; focusedChannel = nil; lastFocusedChannel = nil } label: { Text(title) }
-            .buttonStyle(TVGuideCategoryStyle(selected: group == value))
-            .accessibilityAddTraits(group == value ? [.isSelected] : [])
+    private var groupPinScope: String { PinnedTabs.scope(kind: "live", owner: source.id) }
+    @ViewBuilder private func category(_ title: String, value: String?) -> some View {
+        let pinned = value.map { store.pinnedTabs.contains(scope: groupPinScope, id: $0) } ?? false
+        let button = Button { group = value; focusedChannel = nil; lastFocusedChannel = nil } label: {
+            HStack(spacing: 8) {
+                if pinned { Image(systemName: "pin.fill").font(.system(size: 16)) }
+                Text(title)
+            }
+        }
+        .buttonStyle(TVGuideCategoryStyle(selected: group == value))
+        .accessibilityAddTraits(group == value ? [.isSelected] : [])
+        // "All" (nil) is the row's fixed head: only the source's own groups pin.
+        if let value {
+            button.pinTabMenu(pinned: pinned) {
+                store.pinnedTabs.toggle(scope: groupPinScope, id: value)
+                if !pinned { group = value; focusedChannel = nil; lastFocusedChannel = nil }
+            }
+        } else {
+            button
+        }
     }
 
     /// Plays a channel with the whole playlist to switch through in the player (#1010).
-    private func watch(_ channel: Channel) { store.watch(channel, in: LiveLineup(title: source.name, channels: channels), guide: guide) }
+    private func watch(_ channel: Channel) { store.watch(channel, in: LiveLineup(title: source.name, channels: channels), guide: guide, source: source) }
 
     private func channelRow(_ channel: Channel) -> some View {
         Button { watch(channel) } label: {

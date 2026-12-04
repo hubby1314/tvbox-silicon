@@ -17,6 +17,9 @@ struct MusicNowPlayingScreen: View {
     @State private var showsChannels = false
     @State private var showsSongInfo = false
     @State private var showsSkip = false
+    @State private var showsLyricsPicker = false
+    /// The lyrics' timing over the lines, from the menu; it hides itself again.
+    @State private var showsTiming = false
     /// The song's music video, once found (#3715).
     @State private var video: MusicVideo?
     @Namespace private var cover
@@ -28,7 +31,19 @@ struct MusicNowPlayingScreen: View {
                 header(music, compact: true)
                 Group {
                     switch panel {
-                    case .lyrics: MusicNowPlayingLyrics()
+                    case .lyrics:
+                        // The timing over the lines only when asked for in the menu (#3995): a tap on the lines or a
+                        // scroll puts it away.
+                        MusicNowPlayingLyrics()
+                            .simultaneousGesture(TapGesture().onEnded { hideTiming() })
+                            .onUserScroll { hideTiming() }
+                            .overlay(alignment: .bottom) {
+                                if showsTiming, music.lyrics?.synced == true {
+                                    MusicLyricsTimingBar(music: music, isPresented: $showsTiming)
+                                        .padding(.bottom, 4)
+                                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottom)))
+                                }
+                            }
                     case .queue: MusicUpNext()
                     }
                 }
@@ -51,7 +66,26 @@ struct MusicNowPlayingScreen: View {
         .padding(.horizontal, 28).padding(.top, 30).padding(.bottom, 6)
         .foregroundStyle(.white)
         .tint(.white)
-        .overlay(alignment: .top) { if Self.coversScreen { grabber } }
+        .overlay(alignment: .top) {
+            if Self.coversScreen {
+                HStack {
+                    Button { music.presentsPlayer = false } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.text("Close"))
+                    Spacer(minLength: 0)
+                    grabber
+                    Spacer(minLength: 0)
+                    Color.clear.frame(width: 40, height: 40)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            }
+        }
         // The cover, blurred and slowly turning, as in Music (#3664); the sheet's own backdrop is its colour alone.
         .background { MusicArtworkBackdrop(url: music.track?.artwork, tint: tint, playing: music.isPlaying).ignoresSafeArea() }
         .environment(\.colorScheme, .dark)
@@ -76,14 +110,34 @@ struct MusicNowPlayingScreen: View {
         .onAppear {
             switch UserDefaults.standard.string(forKey: "qaNowPlaying") {
             case "lyrics": panel = .lyrics
+            // `-qaNowPlaying choose-lyrics` opens Choose Lyrics over the lyrics (#3995).
+            case "choose-lyrics":
+                panel = .lyrics
+                Task { try? await Task.sleep(for: .seconds(2)); showsLyricsPicker = true }
+            // `-qaNowPlaying lyrics-timing` opens the timing as the menu does; it shows once timed lyrics are there
+            // (with `-qaLyricsPick <n>`, after picking that entry in Choose Lyrics).
+            case "lyrics-timing":
+                panel = .lyrics
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    if UserDefaults.standard.integer(forKey: "qaLyricsPick") > 0 { showsLyricsPicker = true }
+                    withAnimation(.smooth) { showsTiming = true }
+                }
             case "queue": panel = .queue
             default: break
             }
         }
         #endif
+        .onChange(of: panel) { _, _ in showsTiming = false }
         .sheet(isPresented: $showsChannels) { MusicChannelsView() }
         .sheet(isPresented: $showsSongInfo) { MusicSongInfoView() }
+        .sheet(isPresented: $showsLyricsPicker) { MusicLyricsPicker() }
         .sheet(isPresented: $showsSkip) { EpisodeSkipSettingsView(session: music, book: true).preferredColorScheme(.dark) }
+    }
+
+    private func hideTiming() {
+        guard showsTiming else { return }
+        withAnimation(.smooth) { showsTiming = false }
     }
 
     private var backdrop: some View {
@@ -147,6 +201,25 @@ struct MusicNowPlayingScreen: View {
                     MusicArtistMenu(track: track)
                     MusicAlbumMenu(track: track)
                     if let video { MusicVideoButton(video: video, track: track) }
+                    Button { showsLyricsPicker = true } label: {
+                        Label(L10n.text("Choose Lyrics…"), systemImage: "text.magnifyingglass")
+                    }
+                    if music.lyrics?.synced == true {
+                        Button {
+                            withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { panel = .lyrics }
+                            withAnimation(.smooth) { showsTiming = true }
+                        } label: {
+                            Label(L10n.text("Lyrics Timing…"), systemImage: "timer")
+                        }
+                    }
+                    // Traditional or Simplified, whatever the app is read in (#3987).
+                    if music.lyricsHaveChinese {
+                        Menu {
+                            MusicLyricsScriptPicker().pickerStyle(.inline)
+                        } label: {
+                            Label(L10n.text("Chinese Script"), systemImage: "character")
+                        }
+                    }
                     Divider()
                 }
                 if music.sourceStream != nil {
@@ -229,7 +302,10 @@ struct MusicNowPlayingScreen: View {
 
     private func control(_ symbol: String, size: CGFloat, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: size)).frame(width: 72, height: 72).contentShape(.rect)
+            // Keep the 72-point frame for even spacing, but let taps land only near the glyph:
+            // a full-frame hit area fired when viewers tapped well away from the button (#4064).
+            Image(systemName: symbol).font(.system(size: size)).frame(width: 72, height: 72)
+                .contentShape(Rectangle().inset(by: 14))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.text(label))
@@ -416,6 +492,17 @@ struct NowPlayingZoomSource: ViewModifier {
             content.matchedTransitionSource(id: MusicNowPlayingScreen.zoomSource, in: zoom)
         } else {
             content
+        }
+    }
+}
+private extension View {
+    /// Runs `action` when a finger starts scrolling the scroll view in here, not when it follows the song. iOS 17
+    /// can't tell, so there only a tap or the time puts the lyrics' timing away.
+    @ViewBuilder func onUserScroll(_ action: @escaping () -> Void) -> some View {
+        if #available(iOS 18, *) {
+            onScrollPhaseChange { _, phase in if phase == .interacting { action() } }
+        } else {
+            self
         }
     }
 }

@@ -12,6 +12,8 @@ struct HomeView: View {
     #endif
     /// The first frame is only the section placeholders. The source row is built on the next turn, so the page can appear before that layout.
     @State private var settled = false
+    /// Whether the Watch Now "Clear history" button's confirmation is showing (#3520).
+    @State private var confirmsClearHistory = false
 
     var body: some View {
         #if os(tvOS)
@@ -30,6 +32,9 @@ struct HomeView: View {
             WatchNowPhonePage(config: config, sections: shownSections)
                 .historyDetailsDestination()
                 .overlay { if shownSections.isEmpty && store.watchNowLayout.sourceRows.isEmpty { allHidden } }
+                // A liked song in Favorites plays from here (#1596): before iOS 26.1 there is no tab bar accessory, so
+                // without the strip the tap showed nothing at all, not even a song that failed. Empty from 26.1.
+                .musicPlayerInset()
         } else {
             classic
         }
@@ -308,10 +313,25 @@ struct HomeView: View {
 
     private func continueWatching(_ entries: [PlaybackHistoryEntry]) -> some View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
-            SectionHeader(title: L10n.text("Continue Watching")) { openSection(.history) }
+            // SectionHeader only takes a title button, so the delete sits beside it (#3520):
+            // clearing history lived only inside the history page, behind its "…" menu.
+            HStack {
+                SectionHeader(title: L10n.text("Continue Watching")) { openSection(.history) }
+                Spacer()
+                Button { confirmsClearHistory = true } label: {
+                    Label(L10n.text("Clear history"), systemImage: "trash").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.plain).frame(width: 44, height: 44)
+                .accessibilityIdentifier("home.continueWatching.clearHistory")
+                .historyDeleteConfirmation(isPresented: $confirmsClearHistory) {
+                    store.playbackHistory.remove(Set(store.visibleHistory.map(\.id)))
+                }
+            }
             ChipRow {
                 HStack(spacing: Layout.cardSpacing) {
-                    ForEach(entries.prefix(12)) { HistoryCard(entry: $0) }
+                    ForEach(entries.prefix(12)) {
+                        HistoryCard(entry: $0, posterAspectRatio: HistoryMetrics.landscapeShape, cardWidth: HistoryMetrics.landscapeCard)
+                    }
                 }.padding(.vertical, 6)
             }
         }

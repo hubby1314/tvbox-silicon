@@ -259,7 +259,7 @@ extension View {
     /// `searchFocused`; before iOS 18 a search field can't be focused from code, so it keeps the viewer's focus.
     @ViewBuilder func searchFieldFocused(_ focused: FocusState<Bool>.Binding) -> some View {
         #if os(macOS)
-        environment(\.pageSearchFocus, focused)
+        searchFocused(focused)
         #else
         if #available(iOS 18, *) { searchFocused(focused) } else { self }
         #endif
@@ -1027,6 +1027,8 @@ extension EnvironmentValues { @Entry var glassControls = true }
 /// A horizontal chip row: a `ScrollStrip` (drag and arrows on Mac), or a plain focus-driven
 /// scroll view on tvOS.
 struct ChipRow<Content: View>: View {
+    /// The chip the strip keeps in view, such as the selection or a freshly pinned one.
+    var scrollTo: String? = nil
     @ViewBuilder let content: Content
     var body: some View {
         #if os(tvOS)
@@ -1035,8 +1037,27 @@ struct ChipRow<Content: View>: View {
         #else
         // Room inside the strip's clip for the glass chips' edges and hover growth, given back
         // outside so the first chip still lines up with the page.
-        ScrollStrip { content.padding(.horizontal, 6) }.padding(.horizontal, -6)
+        ScrollStrip(scrollTo: scrollTo) { content.padding(.horizontal, 6) }.padding(.horizontal, -6)
         #endif
+    }
+}
+
+/// The Pin/Unpin action of a category chip's long-press menu, shared by `pinTabMenu` and the plain strips' `actions`.
+struct PinTabButton: View {
+    let pinned: Bool
+    let toggle: () -> Void
+    var body: some View {
+        Button(action: toggle) {
+            Label(L10n.text(pinned ? "Unpin" : "Pin to Top"), systemImage: pinned ? "pin.slash" : "pin")
+        }
+    }
+}
+
+extension View {
+    /// A category chip's long-press menu (right-click on the Mac): pin the tab at its row's front, so one far
+    /// to the right stops needing the scroll every time the page opens. Pinned chips lead with `pin.fill`.
+    func pinTabMenu(pinned: Bool, toggle: @escaping () -> Void) -> some View {
+        contextMenu { PinTabButton(pinned: pinned, toggle: toggle) }
     }
 }
 
@@ -1210,6 +1231,11 @@ enum PosterPalette {
         try? await PosterLoader.shared.load(PosterResource(url: url, headers: headers)).image
     }
 
+    /// The cover at most `pixels` on its longer side, from the same cache: the widgets' thumbnails (App/WidgetPublisher.swift).
+    static func image(_ url: URL, headers: [String: String] = [:], pixels: Int) async -> CGImage? {
+        try? await PosterLoader.shared.load(PosterResource(url: url, headers: headers), pixels: pixels).image
+    }
+
     /// Decodes a cover into memory ahead of showing it, so a `PosterImage` given it draws it in its first frame rather
     /// than going blank while it loads. False when it couldn't be loaded.
     static func preload(_ url: URL, pixels: Int = PosterLoader.standardPixels) async -> Bool {
@@ -1241,8 +1267,25 @@ private actor PosterLoader {
 
     /// A cover already decoded in memory, read at once: a view made again for a cover it showed before draws it in its
     /// first frame, instead of the placeholder until `load` answers.
-    nonisolated func cached(_ resource: PosterResource, pixels: Int = standardPixels) -> PosterBitmap? {
-        cache.object(forKey: Self.key(resource, pixels) as NSString)
+    nonisolated func cached(_ resource: PosterResource, pixels: Int = standardPixels, shape: CGFloat? = nil) -> PosterBitmap? {
+        cache.object(forKey: Self.key(resource, pixels, shape: shape) as NSString)
+    }
+
+    private static func key(_ resource: PosterResource, _ pixels: Int, shape: CGFloat?) -> String {
+        shape.map { key(resource, pixels) + "\n@\($0)" } ?? key(resource, pixels)
+    }
+
+    /// The cover fitted to a frame of `shape` (width over height): itself when it is about as wide, else
+    /// `PosterImage.whole`. Kept beside the plain one, so a card made again draws it in its first frame.
+    func load(_ resource: PosterResource, pixels: Int = standardPixels, shape: CGFloat?) async throws -> PosterBitmap {
+        guard let shape else { return try await load(resource, pixels: pixels) }
+        let key = Self.key(resource, pixels, shape: shape) as NSString
+        if let image = cache.object(forKey: key) { return image }
+        let plain = try await load(resource, pixels: pixels)
+        guard let whole = PosterImage.whole(plain.image, shape: shape) else { return plain }
+        let bitmap = PosterBitmap(whole)
+        cache.setObject(bitmap, forKey: key, cost: whole.bytesPerRow * whole.height)
+        return bitmap
     }
 
     private static func key(_ resource: PosterResource, _ pixels: Int) -> String {
@@ -1302,6 +1345,9 @@ struct PosterImage: View {
     var aspect: Binding<CGFloat?>? = nil
     /// The longest side to decode, for an image drawn larger than posters are (`PosterLoader.standardPixels`).
     var pixels = PosterLoader.standardPixels
+    /// The frame's width over height, for a cover that may not fit it: one much narrower (a portrait poster on a
+    /// landscape card) stands whole over a blurred, dimmed fill of itself instead of being cropped to its middle band.
+    var shape: CGFloat? = nil
     @State private var bitmap: PosterBitmap?
     #if os(tvOS)
     @Environment(\.coverOverlays) private var overlays
@@ -1313,12 +1359,12 @@ struct PosterImage: View {
     #endif
     private var resource: PosterResource? { url.map { PosterResource(url: $0, headers: headers) } }
     /// The loaded image or, until it arrives, the one the loader already holds for this address (#857).
-    private var shown: PosterBitmap? { bitmap ?? resource.flatMap { PosterLoader.shared.cached($0, pixels: pixels) } }
-    private struct Request: Hashable { let resource: PosterResource?, pixels: Int }
+    private var shown: PosterBitmap? { bitmap ?? resource.flatMap { PosterLoader.shared.cached($0, pixels: pixels, shape: shape) } }
+    private struct Request: Hashable { let resource: PosterResource?, pixels: Int, shape: CGFloat? }
     var body: some View {
         artwork(shown)
         .contentShape(.rect)
-        .task(id: Request(resource: resource, pixels: pixels)) {
+        .task(id: Request(resource: resource, pixels: pixels, shape: shape)) {
             bitmap = nil
             guard let resource else { return }
             // A cover that failed once usually loads on a second try: the CDN hiccuped, or the card came on
@@ -1329,12 +1375,33 @@ struct PosterImage: View {
                     try? await Task.sleep(for: .seconds(2))
                     if Task.isCancelled { return }
                 }
-                guard let image = try? await PosterLoader.shared.load(resource, pixels: pixels), !Task.isCancelled else { continue }
+                guard let image = try? await PosterLoader.shared.load(resource, pixels: pixels, shape: shape), !Task.isCancelled else { continue }
                 bitmap = image
                 aspect?.wrappedValue = CGFloat(image.image.width) / CGFloat(max(image.image.height, 1))
                 return
             }
         }
+    }
+
+    /// A cover much narrower than the frame (`shape`, width over height) drawn whole in the middle of a frame-shaped
+    /// image, over a blurred and dimmed fill of itself. Nil when the cover is near enough the shape to be cropped.
+    nonisolated static func whole(_ image: CGImage, shape: CGFloat) -> CGImage? {
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        guard width > 0, height > 0, shape > 0, width / height < shape * 0.8,
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        // The fill: the cover's middle band at the frame's shape, blurred as Discover's backdrops are (no Core Image).
+        let band = CGRect(x: 0, y: ((height - width / shape) / 2).rounded(), width: width, height: (width / shape).rounded())
+        guard let middle = image.cropping(to: band), let blur = DiscoverPainter.blurred(middle, sigma: 0.06, space: space) else { return nil }
+        let outWidth = Int((height * shape).rounded()), outHeight = Int(height)
+        guard let output = CGContext(data: nil, width: outWidth, height: outHeight, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        output.interpolationQuality = .high
+        let frame = CGRect(x: 0, y: 0, width: outWidth, height: outHeight)
+        output.draw(blur, in: frame)
+        output.setFillColor(CGColor(gray: 0, alpha: 0.3))
+        output.fill(frame)
+        output.draw(image, in: CGRect(x: (CGFloat(outWidth) - width) / 2, y: 0, width: width, height: height))
+        return output.makeImage()
     }
 
     #if os(tvOS)
@@ -1533,11 +1600,15 @@ struct ChannelSkeletonGrid: View {
 
 struct ChipSkeletonRow: View {
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach([64, 88, 72, 100, 76, 84], id: \.self) { width in
-                SkeletonBlock(cornerRadius: 18).frame(width: CGFloat(width), height: 36)
+        // Scrolls like the real ChipRow it stands in for: the placeholder pills are fixed-width and together wider
+        // than a phone, and an HStack that could not shrink stretched the page's column past the screen, so the
+        // loading card beside it bled off both edges until the categories arrived (#3931).
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach([64, 88, 72, 100, 76, 84], id: \.self) { width in
+                    SkeletonBlock(cornerRadius: 18).frame(width: CGFloat(width), height: 36)
+                }
             }
-            Spacer(minLength: 0)
         }
         .padding(.vertical, 4).accessibilityHidden(true)
     }
@@ -1915,26 +1986,49 @@ extension Color {
 }
 
 extension View {
-    /// A page's search field. iPhone, iPad and Apple TV: the system's (`searchable`). Mac: `PageSearchField`, an item of
-    /// the page's own toolbar. The system's always goes to the window's trailing end, whatever placement it is given,
-    /// and that is over the assistant's panel when it is open.
+    /// A page's search field: the system's (`searchable`) on every platform, in the window's toolbar on the Mac.
+    /// A field of our own in a `ToolbarItem` hung the Mac: SwiftUI 26 hosts a toolbar item's content in
+    /// `AppKitToolbarItem`, and its `updateGlassBehavior` re-enters `NSRunLoop.addObserver` whenever that item — the
+    /// one holding the keyboard — is torn down. A Chinese IME is deactivated on the way out
+    /// (`IMKInputSession deactivate`), which waits for its reply inside a nested RunLoop; that RunLoop then runs the
+    /// observer just added, which calls back in, and the main thread spins there for good. It took one pinyin word and
+    /// then Back to wedge the window (#3921, #3927). The system's field is an `NSSearchToolbarItem` AppKit builds and
+    /// tears down itself, so none of that code is on the way.
     @ViewBuilder func pageSearchable(text: Binding<String>, isPresented: Binding<Bool>? = nil, placement: SearchFieldPlacement = .automatic,
                                      prompt: String) -> some View {
-        #if os(macOS)
-        toolbar {
-            ToolbarItem(placement: .primaryAction) { PageSearchField(text: text, prompt: prompt, presented: isPresented) }
-        }
-        #elseif os(tvOS)
+        #if os(tvOS)
         // tvOS has no `isPresented` form.
         searchable(text: text, placement: placement, prompt: Text(prompt))
         #else
         if let isPresented {
             searchable(text: text, isPresented: isPresented, placement: placement, prompt: Text(prompt))
+                .searchFieldWidth()
         } else {
             searchable(text: text, placement: placement, prompt: Text(prompt))
+                .searchFieldWidth()
         }
         #endif
     }
+
+    #if os(macOS)
+    /// Keeps the window's search field the size of the one we used to draw (`PageSearchField` was 220 × 28), instead of
+    /// the width macOS 26 gives it on its own. There the field takes every point the toolbar has left over: a 900 pt
+    /// window left it 325 pt wide, which reads as a second title bar rather than a search box. `NSSearchToolbarItem`
+    /// says the field's width constraint "could be updated after assigned", so it is a constraint of ours, not a hack
+    /// on the glass platter. Height stays as AppKit draws it: the platter is the toolbar's own control height, and
+    /// pinning it makes the glass capsule clip the field.
+    func searchFieldWidth(_ width: CGFloat = 200) -> some View {
+        background(SearchFieldWidthAnchor(width: width))
+            .background {
+                // ⌘F went to the field this replaced; the system's search field has no shortcut of its own.
+                Button("") { SearchFieldWidthAnchor.focusField() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+            }
+    }
+    #else
+    func searchFieldWidth(_ width: CGFloat = 200) -> some View { self }
+    #endif
 
     #if os(macOS)
     /// A section page showing its search results in place (Live TV, Music, Global Search): there is no page under them for
@@ -1953,65 +2047,89 @@ extension View {
     }
     #endif
 
-    /// Return in the page's search field: `onSubmit(of: .search)`, and on the Mac `PageSearchField`'s Return.
+    /// Return in the page's search field: Return or the keyboard's Search key.
     func onSearchSubmit(_ action: @escaping () -> Void) -> some View {
-        onSubmit(of: .search, action).environment(\.pageSearchSubmit, action)
+        onSubmit(of: .search, action)
     }
-}
-
-extension EnvironmentValues {
-    @Entry var pageSearchSubmit: (() -> Void)? = nil
-    #if os(macOS)
-    @Entry var pageSearchFocus: FocusState<Bool>.Binding? = nil
-    #endif
 }
 
 #if os(macOS)
-/// The Mac's search field for a page, at the trailing end of the page's part of the title bar. Return submits
-/// (`onSearchSubmit`), Escape clears it and then leaves it, ⌘F goes to it.
-private struct PageSearchField: View {
-    @Binding var text: String
-    let prompt: String
-    /// Set while the field has the keyboard, as `searchable`'s `isPresented`; setting it false leaves the field.
-    var presented: Binding<Bool>?
-    @Environment(\.pageSearchSubmit) private var submit
-    @Environment(\.pageSearchFocus) private var pageFocus
-    @FocusState private var ownFocus: Bool
-    private var focus: FocusState<Bool>.Binding { pageFocus ?? $ownFocus }
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField(prompt, text: $text)
-                .textFieldStyle(.plain)
-                .focused(focus)
-                .onSubmit { submit?() }
-                .onExitCommand { if text.isEmpty { focus.wrappedValue = false } else { text = "" } }
-            if !text.isEmpty {
-                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel(L10n.text("Clear Search"))
+/// The constraint `searchFieldWidth` puts on the window's search field, and when to put it there.
+private struct SearchFieldWidthAnchor: NSViewRepresentable {
+    let width: CGFloat
+
+    func makeNSView(context: Context) -> Anchor { Anchor(width: width) }
+    func updateNSView(_ view: Anchor, context: Context) { view.width = width; view.syncSoon() }
+    static func dismantleNSView(_ view: Anchor, coordinator: ()) { view.stop() }
+
+    /// Focuses the window's search field, as ⌘F did for the field `searchFieldWidth` replaced.
+    static func focusField() {
+        guard let window = NSApp.keyWindow,
+              let item = window.toolbar?.items.compactMap({ $0 as? NSSearchToolbarItem }).first else { return }
+        window.makeFirstResponder(item.searchField)
+    }
+
+    final class Anchor: NSView {
+        static let constraintID = "yingxia.searchFieldWidth"
+        var width: CGFloat
+        private var retries: [DispatchWorkItem] = []
+        private weak var trackedWindow: NSWindow?
+
+        init(width: CGFloat) {
+            self.width = width
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            trackedWindow = window
+            syncSoon()
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { stop() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        func stop() {
+            cancelRetries()
+            trackedWindow = nil
+        }
+
+        /// The toolbar's search item is made some time after the page's view joins the window, and again whenever a page
+        /// replaces this one, so look now and a few run loops later.
+        func syncSoon() {
+            cancelRetries()
+            sync()
+            for delay in [0.05, 0.2, 0.6] {
+                let work = DispatchWorkItem { [weak self] in self?.sync() }
+                retries.append(work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(width: 220, height: 28)
-        .modifier(PageSearchFieldPlate())
-        .background {
-            Button("") { focus.wrappedValue = true }
-                .keyboardShortcut("f", modifiers: .command)
-                .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
-        }
-        .onChange(of: focus.wrappedValue) { _, focused in if presented?.wrappedValue != focused { presented?.wrappedValue = focused } }
-        .onChange(of: presented?.wrappedValue) { _, shown in if let shown, shown != focus.wrappedValue { focus.wrappedValue = shown } }
-    }
-}
 
-/// macOS 26 draws the toolbar item's glass capsule around the field; before, a plain rounded plate.
-private struct PageSearchFieldPlate: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26, *) {
-            content
-        } else {
-            content.background(.quaternary, in: Capsule())
+        func sync() {
+            guard let window = trackedWindow ?? self.window, let items = window.toolbar?.items else { return }
+            for item in items {
+                guard let search = item as? NSSearchToolbarItem else { continue }
+                if search.preferredWidthForSearchField != width { search.preferredWidthForSearchField = width }
+                let field = search.searchField
+                if let existing = field.constraints.first(where: { $0.identifier == Self.constraintID }) {
+                    if existing.constant != width { existing.constant = width }
+                } else {
+                    let constraint = field.widthAnchor.constraint(equalToConstant: width)
+                    constraint.identifier = Self.constraintID
+                    // Under SwiftUI's own constraints: the field still takes the width when its item is focused.
+                    constraint.priority = .init(999)
+                    constraint.isActive = true
+                }
+            }
+        }
+
+        private func cancelRetries() {
+            retries.forEach { $0.cancel() }
+            retries = []
         }
     }
 }

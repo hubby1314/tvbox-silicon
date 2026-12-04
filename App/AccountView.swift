@@ -1,6 +1,9 @@
 import AuthenticationServices
 import SwiftUI
 import TVCore
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// Settings › Account: sign in with Apple or Telegram. Signed in, a member card leads (black and gold for Pro), then the
 /// redeem code field in supported builds, how points are earned as tiles, the person's feedback and merged pull
@@ -14,6 +17,14 @@ struct AccountView: View {
     @State private var confirmsDeletion = false
     @State private var appleRequest = AppleSignInRequest()
     @Environment(\.scenePhase) private var scenePhase
+    #if !os(tvOS)
+    /// The viewer's own picture (#4038): asked for as the reader asks for its background.
+    @State private var choosingPhoto = false
+    @State private var avatar: CGImage?
+    #if os(iOS)
+    @State private var pickedPhoto: PhotosPickerItem?
+    #endif
+    #endif
 
     var body: some View {
         page {
@@ -68,6 +79,28 @@ struct AccountView: View {
         } message: {
             Text(L10n.text("Your feedback points and Pro time are deleted with it, and can't be brought back."))
         }
+        .task {
+            let id = Profiles.shared.current.id
+            avatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value
+        }
+        #if os(iOS)
+        .photosPicker(isPresented: $choosingPhoto, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            Task {
+                setAvatar(try? await item.loadTransferable(type: Data.self))
+                pickedPhoto = nil
+            }
+        }
+        #elseif os(macOS)
+        .fileImporter(isPresented: $choosingPhoto, allowedContentTypes: [.image]) { result in
+            guard case .success(let url) = result else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            let data = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            setAvatar(data)
+        }
+        #endif
         #endif
     }
 
@@ -89,6 +122,15 @@ struct AccountView: View {
         notice = nil
         error = failure.localizedDescription
     }
+
+    #if !os(tvOS)
+    private func setAvatar(_ data: Data?) {
+        guard let data, let jpeg = ProfileAvatar.prepare(data) else { return }
+        let id = Profiles.shared.current.id
+        guard (try? ProfileAvatar.save(jpeg, profileID: id)) != nil else { return }
+        Task { avatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value }
+    }
+    #endif
 
     // MARK: Signed out
 
@@ -205,7 +247,28 @@ struct AccountView: View {
         return MemberCard(name: account.displayName, providers: account.identities.map(\.provider),
                           points: account.points?.total ?? account.feedback.points, tier: tier,
                           memberSince: account.identities.map(\.created).min().map { Date(timeIntervalSince1970: $0) },
-                          avatarURL: account.telegramAvatar)
+                          avatarURL: account.telegramAvatar, customAvatar: customAvatar, avatarActions: avatarActions)
+    }
+
+    /// Long-pressing the card's picture sets the viewer's own (#4038); not on Apple TV, which has no photos to pick.
+    private var avatarActions: MemberCard.AvatarActions? {
+        #if os(tvOS)
+        nil
+        #else
+        MemberCard.AvatarActions(choose: { choosingPhoto = true },
+                                 remove: avatar == nil ? nil : {
+                                     ProfileAvatar.remove(profileID: Profiles.shared.current.id)
+                                     avatar = nil
+                                 })
+        #endif
+    }
+
+    private var customAvatar: CGImage? {
+        #if os(tvOS)
+        nil
+        #else
+        avatar
+        #endif
     }
 
     @ViewBuilder private func cardSection(_ account: Account) -> some View {
@@ -672,6 +735,9 @@ private struct SignInButton: View {
 /// it says what an account is for.
 struct AccountHeaderRow: View {
     @State private var accounts = AccountStore.shared
+    @AppStorage(IconStyle.key) private var iconStyle = IconStyle.kubai
+    /// The viewer's own picture, when they set one (#4038).
+    @State private var customAvatar: CGImage?
     var body: some View {
         RouteLink { AccountView() } label: {
             HStack(spacing: 14) {
@@ -694,18 +760,40 @@ struct AccountHeaderRow: View {
             .padding(.vertical, 8)
         }
         .accessibilityIdentifier("settings.account")
-        .task { await accounts.refresh() }
+        .task {
+            await loadCustomAvatar()
+            await accounts.refresh()
+        }
+        // Set or taken away on the Account page (a long press on the card's picture).
+        .onReceive(NotificationCenter.default.publisher(for: ProfileAvatar.changed)) { _ in
+            Task { await loadCustomAvatar() }
+        }
         .task { await accounts.checkAppTransaction() }
     }
 
-    /// The signed-in person's Telegram picture or initial; signed out, the account artwork.
+    private func loadCustomAvatar() async {
+        let id = Profiles.shared.current.id
+        customAvatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value
+    }
+
+    /// The viewer's own picture when they set one (#4038); else the signed-in person's Telegram picture or
+    /// initial; signed out, the account artwork.
     @ViewBuilder private var avatar: some View {
-        if let account = accounts.account, !account.displayName.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let customAvatar {
+            Image(decorative: customAvatar, scale: 1).resizable().scaledToFill()
+                .frame(width: 58, height: 58).clipShape(Circle())
+                .accessibilityHidden(true)
+        } else if let account = accounts.account, !account.displayName.trimmingCharacters(in: .whitespaces).isEmpty {
             AccountAvatar(name: account.displayName, url: account.telegramAvatar, size: 58,
                           initialFont: .system(size: 24, weight: .semibold, design: .rounded), foreground: .white,
                           background: LinearGradient(colors: [Color(red: 0.45, green: 0.47, blue: 1),
                                                               Color(red: 0.32, green: 0.3, blue: 0.86)],
                                                      startPoint: .top, endPoint: .bottom))
+        } else if iconStyle == .symbols {
+            Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
+                .symbolRenderingMode(.hierarchical).foregroundStyle(Brand.indigo)
+                .frame(width: 58, height: 58)
+                .accessibilityHidden(true)
         } else {
             Image("k-user-round-indigo").resizable().interpolation(.high).scaledToFit()
                 .frame(width: 64, height: 64).frame(width: 58, height: 58)

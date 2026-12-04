@@ -62,6 +62,7 @@ struct NovelPageKey: Equatable {
     private(set) var loaded: [Int] = []
     private var counts: [Int: Int] = [:]
     private(set) var loadingNext = false
+    var autoAdvance = false
     /// The line at the top of the screen.
     var anchor: String?
     /// Index of each line in `lines` by its id, so anchor lookups stay O(1) as chapters accumulate; not observed.
@@ -498,7 +499,14 @@ struct NovelReaderView: View {
     }
 
     private var dark: Bool { store.appearance.isDark(scheme == .dark) }
-    private var colors: (background: Color, text: Color) { store.theme.colors(dark: dark) }
+    /// The theme the page follows now: in Automatic, the dark theme once the system turns dark (#3230).
+    private var activeTheme: NovelTheme { dark && store.appearance == .automatic ? (store.darkTheme ?? store.theme) : store.theme }
+    private var colors: (background: Color, text: Color) {
+        // The theme's pair, with either half set apart from it (#3204, #3231); in Automatic the dark half may
+        // follow a second theme (#3230).
+        let theme = activeTheme.colors(dark: dark)
+        return (store.pageColor.color ?? theme.background, store.textColor.color ?? theme.text)
+    }
     private var style: NovelTypeStyle {
         NovelTypeStyle(fontSize: store.fontSize, lineHeight: store.lineHeight, font: store.font, text: colors.text, fontsReady: fonts.generation,
                        paragraphSpacing: store.paragraphSpacing, script: store.script)
@@ -526,6 +534,9 @@ struct NovelReaderView: View {
         }
         .foregroundStyle(colors.text)
         .environment(\.colorScheme, dark ? .dark : .light)
+        .task(id: "\(model.autoAdvance)-\(store.autoAdvancePagesPerMinute)-\(store.pageTurn)") {
+            await readAutomatically()
+        }
         #if os(iOS)
         .statusBarHidden(!chrome)
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
@@ -851,6 +862,12 @@ struct NovelReaderView: View {
     private func tap(_ location: CGPoint, size: CGSize) {
         if panel != nil { withAnimation(.smooth) { panel = nil }; return }
         if chrome { withAnimation(.smooth) { chrome = false }; return }
+        // A tap in the outer zones turns a page only while Tap to Turn is on (#3175): with it off,
+        // a tap near the top or bottom only shows the chrome, so it never jumps a page by mistake.
+        if !store.tapToTurn {
+            withAnimation(.smooth(duration: 0.2)) { chrome = true }
+            return
+        }
         if store.pageTurn == .pages {
             if location.x < size.width * 0.3 { turn(forward: false) }
             else if location.x > size.width * 0.7 { turn(forward: true) }
@@ -1127,6 +1144,7 @@ struct NovelReaderView: View {
             if panel != nil { Divider().opacity(0.5) }
             chapterRow
             HStack(spacing: tabSpacing) {
+                NovelReaderSpeedControl()
                 tab("contents", L10n.text("Contents"), "list.bullet", selected: false) { showContents = true }
                 tab("text", L10n.text("Text"), "Aa", selected: panel == .text) { toggle(.text) }
                 tab("theme", L10n.text("Theme"), "paintpalette", selected: panel == .theme) { toggle(.theme) }
@@ -1134,6 +1152,11 @@ struct NovelReaderView: View {
                     store.pageTurn == .pages ? "book.pages" : "scroll", selected: false) {
                     store.pageTurn = store.pageTurn == .pages ? .scroll : .pages
                 }
+                tab("automatic", L10n.text(store.pageTurn == .pages ? "Auto Turn Pages" : "Auto Scroll"),
+                    model.autoAdvance ? "pause.fill" : "play.fill", selected: model.autoAdvance) {
+                    model.autoAdvance.toggle()
+                }
+                .accessibilityLabel(L10n.text(model.autoAdvance ? "Pause Automatic Reading" : "Start Automatic Reading"))
             }
         }
         .padding(.horizontal, 18).padding(.vertical, 16)
@@ -1152,6 +1175,42 @@ struct NovelReaderView: View {
     #endif
 
     private func toggle(_ next: Panel) { withAnimation(.smooth(duration: 0.25)) { panel = panel == next ? nil : next } }
+
+    private func readAutomatically() async {
+        guard model.autoAdvance else { return }
+        let duration = 60 / store.autoAdvancePagesPerMinute
+        while !Task.isCancelled, model.autoAdvance {
+            if store.pageTurn == .scroll {
+                if let target = model.turn(forward: true, viewport: viewport, lineHeight: lineHeight),
+                   target != model.anchor {
+                    withAnimation(.linear(duration: duration)) { model.anchor = target }
+                    do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+                } else if model.loadingNext {
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                } else if let last = model.loaded.last, model.next(last) != nil {
+                    await model.loadNext()
+                } else {
+                    model.autoAdvance = false
+                    return
+                }
+            } else {
+                do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+                guard !Task.isCancelled, model.autoAdvance, let place = model.place else { return }
+                if let key = pageKey, model.step(from: place, forward: true, key: key) != nil {
+                    turn(forward: true)
+                } else if model.next(place.chapter) != nil {
+                    guard await model.fetchNeighbour(of: place, forward: true), model.place == place else {
+                        model.autoAdvance = false
+                        return
+                    }
+                    turn(forward: true)
+                } else {
+                    model.autoAdvance = false
+                    return
+                }
+            }
+        }
+    }
 
     /// The chapter buttons with the slider between them on one centre line, and where reading is beneath.
     private var chapterRow: some View {
@@ -1275,6 +1334,15 @@ struct NovelReaderView: View {
                 }
             }
             #endif
+            // #3175: taps in the outer zones turn a page; off, a tap only shows the chrome, so a
+            // tap near the top or bottom never jumps a page by mistake. Apple TV has no tap zones: the remote turns pages.
+            #if !os(tvOS)
+            HStack(spacing: 12) {
+                settingLabel(L10n.text("Tap to Turn Pages"))
+                Toggle(L10n.text("Tap to Turn Pages"), isOn: $store.tapToTurn).labelsHidden()
+                Spacer(minLength: 0)
+            }
+            #endif
             HStack(spacing: 8) {
                 ForEach(NovelFontChoice.allCases) { choice in
                     Button { store.font = choice } label: {
@@ -1333,6 +1401,32 @@ struct NovelReaderView: View {
             #if os(tvOS)
             Color.clear.frame(width: largeAWidth, height: 1)
             #endif
+        }
+    }
+
+    /// A row of colour chips (#3204, #3231): an "Aa" in the colour it would set, on the page colour it would
+    /// leave, so the pair can be read before it is tapped.
+    private func colorRow(_ title: String, _ chips: [(title: String, foreground: Color, background: Color, selected: Bool, pick: () -> Void)]) -> some View {
+        HStack(spacing: 12) {
+            settingLabel(title)
+            HStack(spacing: 10) {
+                ForEach(chips.indices, id: \.self) { index in
+                    let chip = chips[index]
+                    Button(action: chip.pick) {
+                        Text("Aa").font(.system(size: 12, weight: .semibold, design: .serif))
+                            .foregroundStyle(chip.foreground)
+                            .frame(width: 34, height: 34)
+                            .background(chip.background, in: Circle())
+                            .overlay {
+                                Circle().strokeBorder(colors.text.opacity(chip.selected ? 0.9 : 0.2), lineWidth: chip.selected ? 2 : 1)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(chip.title)
+                    .accessibilityAddTraits(chip.selected ? .isSelected : [])
+                }
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -1401,35 +1495,58 @@ struct NovelReaderView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: themeColumns), spacing: 10) {
-                ForEach(NovelTheme.allCases) { theme in
-                    let swatch = theme.colors(dark: dark)
-                    let selected = store.theme == theme
-                    Button { store.theme = theme } label: {
-                        VStack(spacing: 1) {
-                            Text("Aa").font(.system(size: 18, weight: .semibold, design: .serif))
-                            Text(theme.title).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
-                        }
-                        .foregroundStyle(swatch.text)
-                        .frame(maxWidth: .infinity).frame(height: 58)
-                        .background(swatch.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(selected ? colors.text : colors.text.opacity(0.15), lineWidth: selected ? 2 : 1)
-                        }
-                    }
-                    #if os(tvOS)
-                    .buttonStyle(.card)
-                    #else
-                    .buttonStyle(.plain)
-                    #endif
-                    .accessibilityLabel(theme.title)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+            // In Automatic the one grid is the day's light half, and a second picks the dark one (#3230);
+            // with a fixed appearance there is only the half the page ever shows.
+            themeGrid(dark: store.appearance == .automatic ? false : dark, selection: store.theme) { store.theme = $0 }
+            if store.appearance == .automatic {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.text("Dark Theme")).font(.caption).opacity(0.75)
+                        .accessibilityAddTraits(.isHeader)
+                    themeGrid(dark: true, selection: store.darkTheme ?? store.theme) { store.darkTheme = $0 }
                 }
             }
+            // Either half of the theme's pair can be set apart from it (#3204, #3231): the chips show the
+            // colour against the page as it now reads.
+            let pair = activeTheme.colors(dark: dark)
+            colorRow(L10n.text("Text Color"), NovelTextColor.allCases.map { choice in
+                (choice.title, choice.color ?? pair.text, colors.background, store.textColor == choice, { store.textColor = choice })
+            })
+            colorRow(L10n.text("Page Color"), NovelPageColor.allCases.map { choice in
+                (choice.title, colors.text, choice.color ?? pair.background, store.pageColor == choice, { store.pageColor = choice })
+            })
             #if !os(tvOS)
             backgroundSettings
             #endif
+        }
+    }
+
+    /// The page themes as swatches, each drawn in the half of the day it would serve.
+    private func themeGrid(dark: Bool, selection: NovelTheme, set: @escaping (NovelTheme) -> Void) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: themeColumns), spacing: 10) {
+            ForEach(NovelTheme.allCases) { theme in
+                let swatch = theme.colors(dark: dark)
+                let selected = selection == theme
+                Button { set(theme) } label: {
+                    VStack(spacing: 1) {
+                        Text("Aa").font(.system(size: 18, weight: .semibold, design: .serif))
+                        Text(theme.title).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    .foregroundStyle(swatch.text)
+                    .frame(maxWidth: .infinity).frame(height: 58)
+                    .background(swatch.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(selected ? colors.text : colors.text.opacity(0.15), lineWidth: selected ? 2 : 1)
+                    }
+                }
+                #if os(tvOS)
+                .buttonStyle(.card)
+                #else
+                .buttonStyle(.plain)
+                #endif
+                .accessibilityLabel(theme.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
         }
     }
 
@@ -1449,6 +1566,38 @@ struct NovelReaderView: View {
     private let largeAWidth: CGFloat? = nil
     private let smallA: CGFloat = 13
     #endif
+}
+
+private struct NovelReaderSpeedControl: View {
+    @State private var store = NovelStore.shared
+    @State private var showsSpeed = false
+
+    var body: some View {
+        #if os(tvOS)
+        HStack(spacing: 4) {
+            Button { store.autoAdvancePagesPerMinute = max(NovelStore.autoAdvanceRange.lowerBound, store.autoAdvancePagesPerMinute - 1) } label: {
+                Image(systemName: "minus").frame(width: 40, height: 40)
+            }
+            .accessibilityLabel(L10n.text("Decrease Reading Speed"))
+            Text(L10n.text("%lld pages per minute", Int64(store.autoAdvancePagesPerMinute)))
+                .font(.caption.monospacedDigit())
+                .fixedSize()
+            Button { store.autoAdvancePagesPerMinute = min(NovelStore.autoAdvanceRange.upperBound, store.autoAdvancePagesPerMinute + 1) } label: {
+                Image(systemName: "plus").frame(width: 40, height: 40)
+            }
+            .accessibilityLabel(L10n.text("Increase Reading Speed"))
+        }
+        #else
+        Button { showsSpeed = true } label: {
+            Image(systemName: "speedometer").font(.headline).frame(width: 36, height: 36)
+        }
+        .popover(isPresented: $showsSpeed, arrowEdge: .top) {
+            ReadingSpeedPanel(pagesPerMinute: $store.autoAdvancePagesPerMinute, range: NovelStore.autoAdvanceRange)
+        }
+        .accessibilityLabel(L10n.text("Reading Speed"))
+        .accessibilityValue(L10n.text("%lld pages per minute", Int64(store.autoAdvancePagesPerMinute)))
+        #endif
+    }
 }
 
 /// A slider; on Apple TV, which has none, a minus and a plus button around the value.

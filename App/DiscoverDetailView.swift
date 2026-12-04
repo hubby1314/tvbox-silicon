@@ -40,10 +40,14 @@ struct DiscoverDetailView: View {
     private var details: TMDBMatch.Details? { model.details }
     /// The overview: TMDB's when it has one, else the matched source's synopsis (#2367).
     /// A source's synopsis comes from vod_content, so it only helps when the source sends one.
+    /// With Settings › Keep the Source's Own Intro on, the source's own leads and TMDB's is the fallback (#3381).
+    @AppStorage(TMDBMatch.introKey) private var keepsSourceIntro = false
     private var overview: String {
+        let source = sources?.chosen?.video.synopsis ?? ""
+        if keepsSourceIntro, !source.isEmpty { return source }
         let tmdb = details?.overview ?? item.overview
         if !tmdb.isEmpty { return tmdb }
-        return sources?.chosen?.video.synopsis ?? ""
+        return source
     }
     private var dark: Bool { model.paint?.isDark ?? true }
     /// The name Search Sources and the page's search look the title up by: Douban's when the card was Douban's (#2744),
@@ -275,7 +279,8 @@ struct DiscoverDetailView: View {
         .artUnderToolbar(dark ? .dark : .light)
         #else
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(.hidden, for: .navigationBar)
+        // The bar keeps its background, transparent over the art at the top: the synopsis and rails ran under its
+        // buttons once scrolled (#3972).
         .toolbarColorScheme(dark ? .dark : .light, for: .navigationBar)
         #endif
         .toolbar {
@@ -349,6 +354,14 @@ struct DiscoverDetailView: View {
                     if doubanScore != nil { Button(L10n.text("Match Douban Title"), systemImage: "link") { editingDouban = true } }
                 }
                 #endif
+            // A match with too few ratings has no score (#2901): the page showed nothing different
+            // after matching, only the same link button. Show the matched title, so the match is visible.
+            if doubanScore == nil, let manualDouban, manualDouban.key == doubanChoiceKey {
+                Text(L10n.text("Douban: %@", manualDouban.match.title))
+                    .font(.system(size: size * 0.92, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             #if !os(tvOS)
             // A bare link glyph right after the scores reads as a link to Douban, but it opens the manual
             // matcher (#2898). Show it only while the score still needs to be matched: once a score is
@@ -679,7 +692,10 @@ struct DiscoverDetailView: View {
         return TMDBCatalog.Item(id: item.id, mediaType: item.mediaType, name: details.name.isEmpty ? item.name : details.name,
                                 originalName: details.originalName, year: details.year ?? item.year,
                                 overview: details.overview.isEmpty ? item.overview : details.overview,
-                                poster: details.poster ?? item.poster, backdrop: details.backdrop ?? item.backdrop,
+                                // The show's poster is very often season one's; when a later season is selected,
+                                // keep its own artwork on the followed card (#3271).
+                                poster: season?.poster ?? details.poster ?? item.poster,
+                                backdrop: details.backdrop ?? item.backdrop,
                                 rating: details.rating ?? item.rating, genreIDs: item.genreIDs, date: details.date ?? item.date)
     }
 

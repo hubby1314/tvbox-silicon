@@ -3,6 +3,16 @@ import Testing
 @testable import TVCore
 
 struct TMDBMatchTests {
+    // A drive line whose file names only partly parse still gets picture tiles, as on Discover's page (#6537);
+    // a single episode, nothing lined up, or no picture keeps the small chips.
+    @Test func episodeTilesNeedOnlyOneLinedUpEpisode() {
+        #expect(TMDBMatch.showsEpisodeTiles(itemCount: 12, mappedCount: 3, hasPicture: true))
+        #expect(TMDBMatch.showsEpisodeTiles(itemCount: 2, mappedCount: 2, hasPicture: true))
+        #expect(!TMDBMatch.showsEpisodeTiles(itemCount: 1, mappedCount: 1, hasPicture: true))
+        #expect(!TMDBMatch.showsEpisodeTiles(itemCount: 12, mappedCount: 0, hasPicture: true))
+        #expect(!TMDBMatch.showsEpisodeTiles(itemCount: 12, mappedCount: 3, hasPicture: false))
+    }
+
     @Test func episodeNumbersFromSourceNames() {
         #expect(TMDBMatch.episodeNumber("第05集") == 5)
         #expect(TMDBMatch.episodeNumber("EP12") == 12)
@@ -20,6 +30,20 @@ struct TMDBMatchTests {
         #expect(TMDBMatch.episodeNumber("2160p 60fps") == nil)
         #expect(TMDBMatch.episodeNumber("H264 03.mp4") == 3)
         #expect(TMDBMatch.episodeNumber("05.mp4") == 5)
+    }
+
+    // A title with a quality note in brackets reads as a different work than the same title bare, so the poster wall
+    // and TMDB's artwork never came (#5397). The note goes, the title stays.
+    @Test func aLookupTitleDropsBracketNotes() {
+        #expect(TMDBMatch.lookupTitle("青春共体（臻彩）") == "青春共体")
+        #expect(TMDBMatch.lookupTitle("非常律师禹英禑(2022)") == "非常律师禹英禑")
+        // Nothing that names a work is left without the notes: the name is looked up whole, as before.
+        #expect(TMDBMatch.lookupTitle("[4.8GB]E13.mp4【两京十五日】") == "[4.8GB]E13.mp4【两京十五日】")
+        #expect(TMDBMatch.lookupTitle("【两京十五日】") == "【两京十五日】")
+        #expect(TMDBMatch.lookupTitle("【4K】S01E01") == "【4K】S01E01")
+        #expect(TMDBMatch.lookupTitle("The Body (2026)") == "The Body")
+        #expect(TMDBMatch.lookupTitle("钢铁少女团") == "钢铁少女团")
+        #expect(TMDBMatch.lookupTitle("[国语] 球状闪电") == "球状闪电")
     }
 
     private func details(season: Int, episodes: Int, seasons: [(Int, Int)]) throws -> TMDBMatch.Details {

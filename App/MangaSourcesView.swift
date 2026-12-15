@@ -262,7 +262,7 @@ struct MangaRepositoryView: View {
             SettingsIcon(symbol: "book.closed.fill", tint: .orange)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(entry.name).font(.body.weight(.semibold))
+                    Text(ContentText.display(entry.name)).font(.body.weight(.semibold))
                     if !entry.version.isEmpty { Text(entry.version).font(.caption).foregroundStyle(.secondary) }
                 }
                 if !entry.description.isEmpty { Text(entry.description).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
@@ -593,9 +593,11 @@ private struct MangaSettingField: View {
 }
 
 extension MangaSources {
-    /// A source list's name in Settings: Venera's by name, any other by its host.
+    /// A source list's name in Settings: the one the viewer gave it (#3501), else Venera's by name,
+    /// any other by its host.
     static func title(of url: URL) -> String {
-        url == veneraRepository ? L10n.text("Venera Source List") : (url.host() ?? url.absoluteString)
+        shared.repositoryName(url)
+            ?? (url == veneraRepository ? L10n.text("Venera Source List") : (url.host() ?? url.absoluteString))
     }
 }
 

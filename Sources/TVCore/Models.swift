@@ -242,6 +242,9 @@ public struct Site: Identifiable, Codable, Hashable, Sendable {
         }
         let path = api.lowercased()
         if path.hasSuffix(".js") || path.contains(".js?") { return .javascript }
+        // Yingxia private scripts (PrivateScript).
+        if path.hasSuffix(".yxjs") || path.contains(".yxjs?") { return .javascript }
+        if path.hasSuffix(".yxpy") || path.contains(".yxpy?") { return .python }
         if path.contains(".py") || (api.hasPrefix("py_") && raw["ext"]?.string?.lowercased().contains(".py") == true) { return .python }
         return detectedRuntime ?? .jar
     }
@@ -353,19 +356,50 @@ public struct Subscription: Codable, Sendable {
                 return live(v, address: address, name: item["name"]?.string)
             }
         }
-        guard !sites.isEmpty || !lives.isEmpty else { throw TVError.invalidConfiguration }
+        guard !sites.isEmpty || !lives.isEmpty else {
+            // A bare MacCMS API address (…/api.php/provide/vod) answers with its catalogue, not a
+            // configuration: no sites, no lives, just `class` and `list`. The runtime already speaks
+            // to such an endpoint as a type 1 source, so the address imports as one (#3441), as a
+            // bare playlist imports as its own subscription.
+            guard Self.isCMSResponse(raw) else { throw TVError.invalidConfiguration }
+            let name = origin.host() ?? origin.absoluteString
+            let site = Site(key: name, name: name, type: 1, api: origin.absoluteString,
+                            raw: ["key": .string(name), "name": .string(name), "type": .number(1),
+                                  "api": .string(origin.absoluteString)])
+            return Subscription(origin: origin, importedAt: Date(), sites: [site], lives: [], raw: [:])
+        }
         return Subscription(origin: origin, importedAt: Date(), sites: sites, lives: lives, raw: raw)
     }
-    /// An M3U playlist, or a TXT one that opens with a `group,#genre#` header or a `name,url` channel,
-    /// with at least one channel. A malformed JSON configuration never qualifies.
+
+    /// A MacCMS catalogue answer: a `class` list naming its categories (`type_id`/`type_name`) or a
+    /// `list` of titles (`vod_id`/`vod_name`). Both keys alone prove nothing — other JSON has them —
+    /// so an entry must carry the CMS fields.
+    static func isCMSResponse(_ raw: [String: JSONValue]) -> Bool {
+        func entries(_ key: String) -> [[String: JSONValue]] {
+            (raw[key]?.array ?? []).compactMap(\.object)
+        }
+        return entries("class").contains { $0["type_id"] != nil && $0["type_name"]?.string != nil }
+            || entries("list").contains { $0["vod_id"] != nil && $0["vod_name"]?.string != nil }
+    }
+    /// An M3U playlist, or a TXT one whose first channel line is a `group,#genre#` header or a `name,url`
+    /// channel, with at least one channel. A malformed JSON configuration never qualifies. Decoded and
+    /// scanned as the loader reads it (#5505): a GBK list, or one opening with comment or update lines the
+    /// parser skips, imports bare just as it plays inside a configuration's `lives[]`.
     static func isLivePlaylist(_ data: Data, origin: URL) -> Bool {
-        guard let text = String(data: data, encoding: .utf8),
-              let first = text.replacingOccurrences(of: "\u{FEFF}", with: "").split(whereSeparator: \.isNewline)
-                .lazy.map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) else { return false }
-        let parts = first.split(separator: ",", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-        let playlist = first.hasPrefix("#EXTM3U") || first.hasPrefix("#EXTINF:")
-            || (parts.count == 2 && (parts[1] == "#genre#" || parts[1].contains("://")))
-        return playlist && (try? Playlist.parse(text, origin: origin)) != nil
+        let text = Playlist.text(data)
+        let lines = text.replacingOccurrences(of: "\u{FEFF}", with: "").split(whereSeparator: \.isNewline)
+            .lazy.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.prefix(50)
+        for line in lines {
+            if line.hasPrefix("#EXTM3U") || line.hasPrefix("#EXTINF:") {
+                return (try? Playlist.parse(text, origin: origin)) != nil
+            }
+            // Lines the parser skips — comments, and lines with no comma to split a name from an address.
+            if line.hasPrefix("#") || !line.contains(",") { continue }
+            let parts = line.split(separator: ",", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            let playlist = parts.count == 2 && (parts[1] == "#genre#" || parts[1].contains("://"))
+            return playlist && (try? Playlist.parse(text, origin: origin)) != nil
+        }
+        return false
     }
 }
 
@@ -439,20 +473,29 @@ public struct Channel: Identifiable, Codable, Hashable, Sendable {
     public var alternates: [ChannelLine] = []
     /// The playlist's `tvg-id` (or `tvg-name`) for the channel, to find it in a program guide (#802). Saved.
     public var guideID: String? = nil
+    /// The live source this channel was loaded from, so favorites can be cleaned when that source is removed (#5655).
+    /// Saved with a favorite; older favorites have none and are matched by their address instead.
+    public var sourceID: String? = nil
     /// Provider-declared history support for this address, saved with favorites.
     public var catchup: ChannelCatchup? = nil
     /// A finite programme generated from a catchup declaration; never a live-room or automatic next-channel item.
     public var replay: ProgrammeReplay? = nil
+    /// The original line used to request another interval of this replay, including after it is restored.
+    var replaySource: ChannelLine? = nil
     /// Every address of the channel as a channel of its own, `url` first; just the channel when it has one.
     public var lines: [Channel] {
         [self] + alternates.map {
             var line = Channel(name: name, group: group, url: $0.url, logo: logo, headers: $0.headers)
             line.guideID = guideID
+            line.sourceID = sourceID
             line.catchup = $0.catchup
             return line
         }
     }
-    public var displayGroup: String { group.isEmpty ? L10n.text("Ungrouped") : group }
+    /// The channel's name and group as shown, in the app's script (`ContentText`); playlists mostly
+    /// name their channels in Simplified. The stored name is what favorites and the guide match on.
+    public var displayName: String { ContentText.display(name) }
+    public var displayGroup: String { group.isEmpty ? L10n.text("Ungrouped") : ContentText.display(group) }
     public var id: String { group + "|" + name + "|" + url.absoluteString }
     public init(name: String, group: String = "", url: URL, logo: URL? = nil, headers: [String: String] = [:], skipScope: String? = nil,
                 historyContext: PlaybackHistoryContext? = nil, resumePosition: Double? = nil, subtitles: [ExternalSubtitle] = [],
@@ -461,7 +504,7 @@ public struct Channel: Identifiable, Codable, Hashable, Sendable {
         self.historyContext = historyContext; self.resumePosition = resumePosition; self.subtitles = subtitles
         self.skips = skips; self.bilibiliPart = bilibiliPart
     }
-    private enum CodingKeys: String, CodingKey { case name, group, url, logo, headers, skipScope, historyContext, resumePosition, alternates, guideID, catchup, replay }
+    private enum CodingKeys: String, CodingKey { case name, group, url, logo, headers, skipScope, historyContext, resumePosition, alternates, guideID, sourceID, catchup, replay, replaySource }
     /// Favorites saved before channels had lines have none.
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -475,7 +518,9 @@ public struct Channel: Identifiable, Codable, Hashable, Sendable {
         resumePosition = try values.decodeIfPresent(Double.self, forKey: .resumePosition)
         alternates = try values.decodeIfPresent([ChannelLine].self, forKey: .alternates) ?? []
         guideID = try values.decodeIfPresent(String.self, forKey: .guideID)
+        sourceID = try values.decodeIfPresent(String.self, forKey: .sourceID)
         catchup = try values.decodeIfPresent(ChannelCatchup.self, forKey: .catchup)
         replay = try values.decodeIfPresent(ProgrammeReplay.self, forKey: .replay)
+        replaySource = try values.decodeIfPresent(ChannelLine.self, forKey: .replaySource)
     }
 }

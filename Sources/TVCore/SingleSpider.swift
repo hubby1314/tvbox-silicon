@@ -33,7 +33,8 @@ extension Subscription {
         // same (#2156).
         if origin.pathExtension.lowercased() == "py", !data.starts(with: Data("PK".utf8)) { runtime = .python }
         else if Site.sniffedRuntime(data) == .python { runtime = .python }
-        else if Site.isJavaScriptSpider(data) { runtime = .javascript }
+        // A private `.yxjs` script is sealed, so its spider code can't be seen: its header names the language.
+        else if Site.isJavaScriptSpider(data) || PrivateScript.header(of: data)?.runtime == .javascript { runtime = .javascript }
         else { return nil }
         let file = origin.deletingPathExtension().lastPathComponent
         let key = file.isEmpty || file == "/" ? "spider" : file
@@ -70,14 +71,16 @@ public enum ImportedFiles {
         return files
     }
 
-    static func isScript(_ file: URL) -> Bool { ["js", "py"].contains(file.pathExtension.lowercased()) }
+    static func isScript(_ file: URL) -> Bool { ["js", "py", "yxjs", "yxpy"].contains(file.pathExtension.lowercased()) }
 
     /// Copies a picked file in, replacing an earlier copy of the same name, and returns its address.
     public static func add(_ file: URL) throws -> URL {
         let name = file.lastPathComponent.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         guard !name.isEmpty else { throw TVError.invalidURL }
         let data = try read(file)
-        guard data.count <= 20_000_000 else { throw TVError.unsupported(L10n.text("The playlist exceeds 20 MB. Use a smaller subscription.")) }
+        // A picked subscription can be a single-spider script: complete ones run past 20 MB (#5824), so the cap
+        // matches the subscription download limit instead of its own smaller one.
+        guard data.count <= HTTPClient.subscriptionLimit else { throw TVError.unsupported(L10n.text("The file is larger than %lld MB.", HTTPClient.subscriptionLimit / 1_000_000)) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: directory.appending(path: name), options: .atomic)
         return address(name)
@@ -93,6 +96,36 @@ public enum ImportedFiles {
         }
         if let coordination { throw coordination }
         return try result.get()
+    }
+
+    /// What kind of file the copy behind `address` is, for the diagnostic line of an import that failed: its extension
+    /// and what its first bytes look like, nothing of its content or name. Nil for any other address. A file that isn't
+    /// a subscription fails as "the data isn't in the correct format" whatever it is, which alone doesn't say what
+    /// people pick (error group a4bc0d19c6fe).
+    public static func shape(of address: String) -> String? {
+        guard let url = URL(string: address), url.host()?.lowercased() == host, let file = file(for: url) else { return nil }
+        let ext = url.pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(8)
+        guard let data = try? Data(contentsOf: file) else { return "ext=\(ext.isEmpty ? "-" : String(ext)) looks=missing" }
+        return "ext=\(ext.isEmpty ? "-" : String(ext)) looks=\(looks(data))"
+    }
+
+    /// A coarse name for a file's content from its first bytes.
+    static func looks(_ data: Data) -> String {
+        let head = [UInt8](data.prefix(4096))
+        guard !head.isEmpty else { return "empty" }
+        if head.starts(with: [0x50, 0x4B]) { return "zip" }
+        if head.starts(with: [0x1F, 0x8B]) { return "gzip" }
+        if head.starts(with: [0xFF, 0xFE]) || head.starts(with: [0xFE, 0xFF]) { return "utf16" }
+        if head.contains(0) { return "binary" }
+        // The cut may fall inside a character: up to three bytes less still reads as UTF-8 when the file is.
+        guard let text = (0...3).lazy.compactMap({ String(data: Data(head.dropLast($0)), encoding: .utf8) }).first else { return "other-encoding" }
+        let body = text.drop { $0.isWhitespace || $0 == "\u{FEFF}" }
+        if body.hasPrefix("{") || body.hasPrefix("[") { return "json" }
+        if body.hasPrefix("<") { return "markup" }
+        if body.hasPrefix("#EXTM3U") || body.hasPrefix("#EXTINF") { return "playlist" }
+        if text.contains(#/\b(var|let|const)\s+rule\s*=/#) { return "rule-script" }
+        if text.contains(#/\b(function|import|def|class)\b/#) { return "script" }
+        return "text"
     }
 
     /// Deletes the copy behind an address on the reserved host; any other address is left alone.

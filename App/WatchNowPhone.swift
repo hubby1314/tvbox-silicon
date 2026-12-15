@@ -91,7 +91,7 @@ struct WatchNowPhonePage: View {
             if !store.visibleHistory.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button(L10n.text("Clear history"), systemImage: "trash", role: .destructive) { confirmsDelete = true }
+                        Button(L10n.text("Clear history"), menuIcon: "trash", role: .destructive) { confirmsDelete = true }
                     } label: {
                         Label(L10n.text("More"), systemImage: "ellipsis")
                     }
@@ -119,7 +119,7 @@ struct WatchNowPhonePage: View {
             case .source(let site): WatchNowPhoneSourceRail(site: site, config: config)
             }
         }
-        WatchNowEditButton()
+        WatchNowEditButton().padding(.top, 24)
     }
 
     /// A row's long press: the other lists of the page, in their order (#2967).
@@ -161,6 +161,9 @@ struct WatchNowPhonePage: View {
             if !pinned.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     WatchNowPhoneHeading(title: L10n.text("Pinned Sources"), action: { openSection(.sites) })
+                        // The cards below have their own pin menu (#5899); put the section jump on the
+                        // heading instead, so a long press on a card shows only that card's menu.
+                        .contextMenu { jumpMenu(in: section, jump: jump) }
                     LazyVGrid(columns: Layout.cardColumns, spacing: Layout.cardSpacing) {
                         ForEach(pinned) { site in
                             RouteLink { SiteView(site: site, origin: config.origin, jarURL: config.spiderURL) } label: { SiteCard(site: site, marksPinned: false) }
@@ -171,14 +174,13 @@ struct WatchNowPhonePage: View {
                     .padding(.horizontal, DiscoverLayout.gutter)
                 }
                 .accessibilityIdentifier("home.pinnedSources")
-                .contextMenu { jumpMenu(in: section, jump: jump) }
             }
         case .recommendations: RecommendationsView(config: config, rails: true)
             .contextMenu { jumpMenu(in: section, jump: jump) }
         case .favorites:
-            if !store.visibleFavorites.isEmpty {
+            if !store.homeFavorites.isEmpty {
                 WatchNowPhoneShelf(title: L10n.text("Favorites"), action: { openSection(.favorites) }) {
-                    ForEach(Array(store.visibleFavorites.prefix(20))) { WatchNowPhoneFavorite(item: $0) }
+                    ForEach(Array(store.homeFavorites.prefix(20))) { WatchNowPhoneFavorite(item: $0) }
                 }
                 .contextMenu { jumpMenu(in: section, jump: jump) }
             }
@@ -307,8 +309,6 @@ private struct WatchNowPhoneHero: View {
         let dark = state.paints[entry.id]?.isDark ?? true
         return VStack(spacing: 0) {
             Spacer(minLength: 0)
-            Text(L10n.text("Up Next")).font(.system(size: 13, weight: .semibold)).opacity(0.7)
-                .padding(.bottom, 10)
             Group {
                 if let logo = details?.logo {
                     TMDBArtwork(url: logo, maxPixels: 1000, fill: false).accessibilityLabel(entry.context.videoName)
@@ -321,24 +321,36 @@ private struct WatchNowPhoneHero: View {
             .accessibilityAddTraits(.isHeader)
             Text([EpisodeLabels.historyLabel(entry.context.episodeName, showsDetails: showsFileDetails), SourceLabel(entry.context.sourceName).text].filter { !$0.isEmpty }.joined(separator: " · "))
                 .font(.system(size: 14)).lineLimit(1).padding(.top, 14)
-            if entry.duration > 0 {
-                HStack(spacing: 8) {
-                    Capsule().fill(.primary.opacity(0.25)).frame(width: 90, height: 4)
-                        .overlay(alignment: .leading) { Capsule().fill(.primary).frame(width: 90 * entry.progress) }
-                    Text(HistoryFormat.status(entry)).font(.system(size: 12).monospacedDigit()).opacity(0.75)
-                }
-                .padding(.top, 8)
-            }
             // The detail page's Continue button, in Liquid Glass as it sits on the cover: tinted white over a dark cover,
             // black over a light one (a flat plate before OS 26).
             Button { resume(entry) } label: {
-                Label(L10n.text("Resume"), systemImage: store.resumingHistoryID == entry.id ? "hourglass" : "play.fill")
-                    .font(.headline).lineLimit(1).fixedSize().padding(.horizontal, 8)
+                // How far in, as a ring where the play glyph stood: the bar and the time that stood over the button had a
+                // row of their own. The button is white over a dark cover and black over a light one, so the ring is the
+                // reverse.
+                HStack(spacing: 8) {
+                    if store.resumingHistoryID == entry.id {
+                        Image(systemName: "hourglass")
+                    } else if entry.duration > 0 {
+                        let ink = dark ? Color.black : Color.white
+                        Circle().stroke(ink.opacity(0.25), lineWidth: 3)
+                            .overlay {
+                                Circle().trim(from: 0, to: min(1, max(0.03, entry.progress)))
+                                    .stroke(ink, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                            }
+                            .frame(width: 16, height: 16)
+                    } else {
+                        Image(systemName: "play.fill")
+                    }
+                    Text(L10n.text("Resume"))
+                }
+                .font(.headline).lineLimit(1).fixedSize().padding(.horizontal, 8)
             }
             .controlButton(prominent: true).tint(Brand.accent).appControlSize(.large)
             .environment(\.colorScheme, dark ? .dark : .light)
             .environment(\.glassControls, true)
             .padding(.top, 18)
+            .accessibilityValue(entry.duration > 0 ? HistoryFormat.status(entry) : "")
             .accessibilityIdentifier("home.upNext.resume")
         }
         .padding(.horizontal, 24)
@@ -347,6 +359,12 @@ private struct WatchNowPhoneHero: View {
         .contentShape(Rectangle())
         // The cover itself opens the title too, as Discover's hero does.
         .onTapGesture { resume(entry) }
+        // Long-press takes a title back out of Up Next (#5312), as a Continue Watching card's menu does.
+        .contextMenu {
+            Button(L10n.text("Remove from history"), menuIcon: "trash", role: .destructive) {
+                store.playbackHistory.remove(entry.id)
+            }
+        }
     }
 
     /// On an iPhone the title's watch page opens and resumes it at the top, as a Continue Watching card does.
@@ -524,7 +542,7 @@ private struct WatchNowPhoneFavorite: View {
             }
         case .music(let saved):
             let track = store.favorites.liked(saved)
-            plate(title: track.title, detail: track.artistLine, action: { store.music.play(track) }) {
+            plate(title: track.displayTitle, detail: track.displayArtistLine, action: { store.music.play(track) }) {
                 PosterImage(url: track.artwork, symbol: "music.note")
             }
         case .cloud(let file):
@@ -584,7 +602,7 @@ struct WatchNowPhoneCategoryRail: View {
                     if let row {
                         WatchNowPhoneRow {
                             ForEach(row.videos.prefix(20)) { video in
-                                let cover = WatchNowPhoneCover(title: video.name, detail: video.remarks, poster: video.poster, headers: video.posterHeaders,
+                                let cover = WatchNowPhoneCover(title: video.displayName, detail: video.displayRemarks, poster: video.poster, headers: video.posterHeaders,
                                                               landscape: client.site.landscapeCovers)
                                 if isIndex && video.namesTitle {
                                     Button { store.searchVideos(video.name) } label: { cover }.tmdbCardButton()

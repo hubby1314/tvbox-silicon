@@ -104,9 +104,9 @@ struct WatchNowTVPage: View {
             }
         case .recommendations: RecommendationsView(config: config, rails: true).id("recommendations")
         case .favorites:
-            if !store.visibleFavorites.isEmpty {
+            if !store.homeFavorites.isEmpty {
                 WatchNowTVRail(title: L10n.text("Favorites"), seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.height) { store.section = .favorites }) {
-                    ForEach(Array(store.visibleFavorites.prefix(20))) { WatchNowTVFavorite(item: $0) }
+                    ForEach(Array(store.homeFavorites.prefix(20))) { WatchNowTVFavorite(item: $0) }
                 }
                 .id("favorites")
             }
@@ -495,7 +495,7 @@ private struct WatchNowTVFavorite: View {
             }
         case .music(let saved):
             let track = store.favorites.liked(saved)
-            plate(title: track.title, detail: track.artistLine, action: { store.music.play(track) }) {
+            plate(title: track.displayTitle, detail: track.displayArtistLine, action: { store.music.play(track) }) {
                 MusicArtwork(url: track.artwork, size: 170)
             }
         case .cloud(let file):
@@ -555,7 +555,7 @@ struct WatchNowTVCategoryRail: View {
                 WatchNowTVRail(title: title, seeAll: row == nil ? nil : WatchNowTVSeeAll(height: WatchNowTVCover.height, route: seeAll)) {
                     if let row {
                         ForEach(row.videos.prefix(20)) { video in
-                            let cover = WatchNowTVCover(title: video.name, detail: video.remarks, poster: video.poster, headers: video.posterHeaders)
+                            let cover = WatchNowTVCover(title: video.displayName, detail: video.displayRemarks, poster: video.poster, headers: video.posterHeaders)
                             if isIndex && video.namesTitle {
                                 Button { store.searchVideos(video.name) } label: { cover }.cardButton()
                             } else {
@@ -635,13 +635,15 @@ struct WatchNowTVCategoryRail: View {
     #endif
 
     /// The details the title's page found: the work the viewer chose for it, else a match kept on this device.
+    /// Display only, so the kept answer is read however old it is (#5456): the expiry in `answer(for:)` is for
+    /// asking again, and the page still re-asks there; a card showing last week's backdrop beats one that lost it.
     nonisolated static func knownDetails(_ context: PlaybackHistoryContext) async -> TMDBMatch.Details? {
         guard TMDBMatch.enabled else { return nil }
         let key = TMDBMatchStore.key(source: context.sourceKey, video: context.videoID)
         switch await TMDBMatchStore.shared.choice(for: key) {
         case .some(.none): return nil
         case .some(.work(let type, let id, let season)): return try? await TMDBMatch.details(type, id: id, season: season)
-        case nil: return await TMDBMatchStore.shared.answer(for: key)?.details
+        case nil: return await TMDBMatchStore.shared.kept(for: key)?.details
         }
     }
 }
@@ -656,9 +658,9 @@ struct WatchNowTVCategoryRail: View {
 
     static func key(category: String, client: CatalogClient) -> String { "\(client.origin)|\(client.site.key)|\(category)" }
 
-    func load(category: String, client: CatalogClient) {
+    func load(category: String, client: CatalogClient, force: Bool = false) {
         let key = Self.key(category: category, client: client)
-        if let row = rows[key], Date().timeIntervalSince(row.date) < 600 { return }
+        if !force, let row = rows[key], Date().timeIntervalSince(row.date) < 600 { return }
         guard loading.insert(key).inserted else { return }
         Task {
             defer { loading.remove(key) }

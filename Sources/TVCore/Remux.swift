@@ -33,10 +33,11 @@ public enum Remux {
     }
 
     /// Whether repackaging shows a picture AVPlayer can't decode in the file itself, from its sample entries:
-    /// HEVC that an MP4 tags `hev1` (`dvhe`) plays inside HLS as it is, and VP9 and ByteVC2 (`bvc2`, Hongguo, #957)
+    /// HEVC that an MP4 tags `hev1` (`dvhe`) and H.264 tagged `avc3` (its parameter sets inside the stream, which
+    /// AVPlayer plays as sound alone, #6633) play inside HLS as they are, and VP9 and ByteVC2 (`bvc2`, Hongguo, #957)
     /// are converted. AV1 isn't, as FFmpeg here has no decoder for it.
     public static func showsPicture(_ codecs: [String]) -> Bool {
-        !codecs.isEmpty && codecs.allSatisfy { ["hev1", "dvhe", "vp09", "bvc2"].contains($0) }
+        !codecs.isEmpty && codecs.allSatisfy { ["hev1", "dvhe", "avc3", "vp09", "bvc2"].contains($0) }
     }
 
     /// Opens the file and returns the address of its HLS master playlist on a loopback server. `subtitles`, the
@@ -111,6 +112,22 @@ public enum Remux {
         if let stream = identifier(url).flatMap(RemuxStore.shared.stream) { return stream.copiesHDR }
         guard let plan = session(url)?.plan, plan.tracks.first?.kind == .video else { return false }
         return plan.videoRange != "SDR"
+    }
+
+    /// Whether the repackager converts the picture behind `url` from HDR to SDR: the work the mpv engine does better,
+    /// at full size and with nothing encoded again (`Docs/mpv-player-plan.md`). Not Dolby Vision 5, whose colours
+    /// only the repackager reshapes.
+    public static func convertsHDRPicture(_ url: URL) -> Bool {
+        guard let track = session(url)?.plan?.tracks.first, track.kind == .video else { return false }
+        return track.toneMap && track.stream.doviProfile != 5
+    }
+
+    /// Stops repackaging the file behind `url` and returns its source, still open, for the mpv engine to play;
+    /// nil when the repackager doesn't serve that file. Whoever takes it closes it.
+    public static func handOff(_ url: URL) -> RemuxSource? {
+        guard let id = identifier(url), let session = RemuxStore.shared.session(id) else { return nil }
+        _ = RemuxStore.shared.remove(id)
+        return session.handOff()
     }
 
     /// Whether the picture behind `url` is Dolby Vision profile 5, served as it is: it has no HDR10 picture to
@@ -193,10 +210,11 @@ public enum Remux {
         return try await RemuxServer.shared.base(replacing: url).appending(path: "\(id)/\(name)")
     }
 
-    static func masterWithoutHLG(for url: URL) -> URL? {
-        guard url.lastPathComponent == "master.m3u8",
-              let id = identifier(url), let stream = RemuxStore.shared.stream(id) as? FLVLiveSession,
-              stream.masterWithoutHLG != nil else { return nil }
+    public static func masterWithoutHLG(for url: URL) -> URL? {
+        guard url.lastPathComponent == "master.m3u8", let id = identifier(url),
+              let stream = RemuxStore.shared.stream(id) else { return nil }
+        let alternate = (stream as? FLVLiveSession)?.masterWithoutHLG ?? (stream as? HLSRemuxSession)?.masterWithoutHLG
+        guard alternate != nil else { return nil }
         return url.deletingLastPathComponent().appending(path: FLVLiveSession.implicitHLGMaster)
     }
 
@@ -206,7 +224,15 @@ public enum Remux {
         RemuxStore.shared.remove(id)?.close()
     }
 
-    public static func transfer(for url: URL) -> (received: Int64, host: String?)? { session(url)?.source.transfer }
+    public static func transfer(for url: URL) -> (received: Int64, host: String?)? {
+        if let source = session(url)?.source.transfer { return source }
+        return liveTransfer(for: url)
+    }
+
+    /// The original network connection behind a continuous stream cut into local HLS.
+    public static func liveTransfer(for url: URL) -> (received: Int64, host: String?)? {
+        identifier(url).flatMap { RemuxStore.shared.live($0)?.transfer }
+    }
 
     /// The server did not provide a byte range that can be used to read a file.
     public struct NoByteRanges: LocalizedError {
@@ -637,6 +663,7 @@ final class RemuxStore: @unchecked Sendable {
     }
     func session(_ id: String) -> RemuxSession? { lock.withLock { sessions[id] as? RemuxSession } }
     func segmented(_ id: String) -> HLSRemuxSession? { lock.withLock { sessions[id] as? HLSRemuxSession } }
+    func live(_ id: String) -> FLVLiveSession? { lock.withLock { sessions[id] as? FLVLiveSession } }
     func stream(_ id: String) -> (any SegmentedStream)? { lock.withLock { sessions[id] as? any SegmentedStream } }
     func contains(_ id: String) -> Bool { lock.withLock { sessions[id] != nil } }
     func remove(_ id: String) -> (any RemuxStored)? {
@@ -757,7 +784,9 @@ actor RemuxServer {
             Task {
                 var text: String?
                 if name == "master" { text = stream.master }
-                else if file == FLVLiveSession.implicitHLGMaster { text = (stream as? FLVLiveSession)?.masterWithoutHLG }
+                else if file == FLVLiveSession.implicitHLGMaster {
+                    text = (stream as? FLVLiveSession)?.masterWithoutHLG ?? (stream as? HLSRemuxSession)?.masterWithoutHLG
+                }
                 else if let track = Int(name) { text = await stream.playlist(track) }
                 guard let text else { return send(connection, status: 404) }
                 send(connection, status: 200, body: head ? Data() : Data(text.utf8), length: text.utf8.count, mime: "application/vnd.apple.mpegurl")

@@ -6,10 +6,16 @@ public struct MusicLyricLine: Hashable, Codable, Sendable {
     /// Empty for an instrumental gap.
     public var text: String
     public var translation: String?
-    /// Explicit end of a TTML/YRC line; absent in legacy LRC downloads.
+    /// Explicit end of a TTML/YRC/QRC line; absent in legacy LRC downloads.
     public var endTime: Double?
     /// Sung syllables/words, including their original spacing. Nil for line-only lyrics.
     public var words: [MusicLyricWord]?
+    /// Pronunciation alongside the original text (AMLL's x-roman track).
+    public var romanization: String?
+    /// Background vocals have their own timing, translation and pronunciation.
+    public var isBackground: Bool?
+    /// The TTML performer identifier; nil in saved lyrics from older versions.
+    public var agent: String?
 }
 
 public struct MusicLyricWord: Hashable, Codable, Sendable {
@@ -41,6 +47,11 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
             let mid = (low + high + 1) / 2
             if lines[mid].time <= time { low = mid } else { high = mid - 1 }
         }
+        // A background entrance must not pull the scroll anchor away from a singing lead voice.
+        if lines[low].isBackground == true,
+           let lead = lines.indices.prefix(low + 1).reversed().first(where: {
+               lines[$0].isBackground != true && lines[$0].endTime.map { time < $0 } == true
+           }) { return lead }
         if let end = lines[low].endTime, time >= end {
             // A duet/background phrase may finish before the preceding voice does.
             if let singing = lines.indices.prefix(low).reversed().first(where: { lines[$0].endTime.map { time < $0 } ?? false }) {
@@ -48,9 +59,26 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
             }
             // In a gap the line sung last stays current until the next one starts, as an LRC line does,
             // so the lyrics don't all fade and the player's lyric line doesn't disappear between lines.
-            return lines.indices.prefix(low + 1).max { (lines[$0].endTime ?? 0) <= (lines[$1].endTime ?? 0) } ?? low
+            return lines.indices.prefix(low + 1).max { (lines[$0].endTime ?? 0) < (lines[$1].endTime ?? 0) } ?? low
         }
         return low
+    }
+
+    /// All voices currently singing. Explicit ends stop highlighting through gaps; legacy LRC
+    /// keeps every line at the current timestamp active until the next timestamp.
+    public func activeIndices(at time: Double) -> Set<Int> {
+        guard time.isFinite, synced else { return [] }
+        var active = Set<Int>(), latestStart: Double?
+        for index in lines.indices {
+            let line = lines[index]
+            guard line.time.isFinite, line.time <= time else { continue }
+            latestStart = max(latestStart ?? line.time, line.time)
+            if let end = line.endTime, end.isFinite, end > line.time, time < end { active.insert(index) }
+        }
+        if let latestStart {
+            for index in lines.indices where lines[index].endTime == nil && lines[index].time == latestStart { active.insert(index) }
+        }
+        return active
     }
 
     /// The lyric text without LRC timestamps or per-line translations.
@@ -61,27 +89,42 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
     private static let stamp = try! NSRegularExpression(pattern: "\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]")
     private static let tag = try! NSRegularExpression(pattern: "^\\[([a-zA-Z#]+):([^\\]]*)\\]\\s*$")
 
-    /// Parses LRC text: one or more `[mm:ss.xx]` stamps per line, an `[offset:ms]` tag, metadata
-    /// tags skipped. Text without stamps becomes unsynced lyrics. Nil when there are no words.
+    /// Detects TTML, YRC and QRC before LRC. LRC accepts multiple `[mm:ss.xx]` stamps, an
+    /// `[offset:ms]` tag and metadata. Text without stamps becomes unsynced lyrics; empty text is nil.
     public static func parse(_ lrc: String, translation: String? = nil, platform: MusicPlatform) -> MusicLyrics? {
         let trimmed = lrc.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
         if trimmed.hasPrefix("<") {
-            return parseTTML(trimmed, platform: platform)?.addingTranslation(translation)
+            return (parseTTML(trimmed, platform: platform) ?? parseQRC(trimmed, platform: platform))?.addingTranslation(translation)
+        }
+        if trimmed.range(of: #"(?m)^[\t ]*\[[+-]?\d+,[+-]?\d+\]"#, options: .regularExpression) != nil {
+            // A malformed word timeline must not surface as plain text full of timing tokens.
+            return (parseYRC(trimmed, platform: platform) ?? parseQRC(trimmed, platform: platform))?.addingTranslation(translation)
         }
         let (timed, plain, offset) = lines(of: lrc)
         if timed.isEmpty {
             let text = plain.filter { !$0.isEmpty }
-            return text.isEmpty ? nil : MusicLyrics(lines: text.map { MusicLyricLine(time: 0, text: $0) }, synced: false, platform: platform)
+            return text.isEmpty || isPlaceholderOnly(text) ? nil
+                : MusicLyrics(lines: text.map { MusicLyricLine(time: 0, text: $0) }, synced: false, platform: platform)
         }
-        var result = timed.map { MusicLyricLine(time: max(0, $0.time - offset), text: $0.text) }
-            .enumerated().sorted { $0.element.time == $1.element.time ? $0.offset < $1.offset : $0.element.time < $1.element.time }.map(\.element)
-        guard result.contains(where: { !$0.text.isEmpty }) else { return nil }
+        // The raw stamps ride along: translation matching compares them as written, and a line stamped before
+        // the offset clamps to 0, so its raw stamp can't be recovered from the result time afterwards.
+        typealias Entry = (raw: Double, order: Int, line: MusicLyricLine)
+        let entries: [Entry] = timed.enumerated()
+            .map { item -> Entry in
+                (raw: item.element.time, order: item.offset, line: MusicLyricLine(time: max(0, item.element.time - offset), text: item.element.text))
+            }
+            .sorted { a, b in a.line.time == b.line.time ? a.order < b.order : a.line.time < b.line.time }
+        var result: [MusicLyricLine] = entries.map { $0.line }
+        guard result.contains(where: { !$0.text.isEmpty }), !isPlaceholderOnly(result.map(\.text)) else { return nil }
         if let translation {
-            let (translated, _, translatedOffset) = lines(of: translation)
-            let usable = translated.filter { !$0.text.isEmpty && $0.text != "//" }.map { (time: max(0, $0.time - translatedOffset), text: $0.text) }
+            let (translated, _, _) = lines(of: translation)
+            // Translations are stamped like the original file, before its offset, so their stamps compare
+            // against the original stamps as written. Applying the translation's own [offset:] here as well
+            // shifted every stamp a second time: with the same offset on both files, nothing within the
+            // 0.35 s window matched once the offset passed it, and the translation silently vanished.
+            let usable = translated.filter { !$0.text.isEmpty && $0.text != "//" }
             for index in result.indices where !result[index].text.isEmpty {
-                // Translations are stamped like the original file, before its offset.
-                let time = result[index].time + offset
+                let time = entries[index].raw
                 if let match = usable.min(by: { abs($0.time - time) < abs($1.time - time) }), abs(match.time - time) < 0.35,
                    match.text != result[index].text {
                     result[index].translation = match.text
@@ -107,13 +150,36 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
         return creditLine.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
     }
 
+    /// Catalogs mark an instrumental with a placeholder line instead of no lyrics ("纯音乐，请欣赏", QQ's
+    /// "此歌曲为没有填词的纯音乐，请您欣赏"); shown as the current lyric it reads as a sung line (#5785).
+    /// Lyrics that are only that line, credits aside, are no lyrics: the player says so, and the loader
+    /// can ask another source instead of settling for the placeholder.
+    static func isPlaceholderOnly(_ texts: [String]) -> Bool {
+        let sung = texts.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !isCredit($0) }
+        return !sung.isEmpty && sung.allSatisfy { placeholders.contains(normalized($0)) }
+    }
+
+    /// The known placeholder lines, Simplified and Traditional, without their punctuation.
+    private static let placeholders: Set<String> = [
+        "纯音乐", "纯音乐请欣赏", "此歌曲为没有填词的纯音乐请欣赏", "此歌曲为没有填词的纯音乐请您欣赏",
+        "純音樂", "純音樂請欣賞", "此歌曲為沒有填詞的純音樂請欣賞", "此歌曲為沒有填詞的純音樂請您欣賞",
+    ]
+
+    private static func normalized(_ text: String) -> String {
+        String(text.unicodeScalars.filter {
+            !CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).contains($0)
+        })
+    }
+
     private static func lines(of lrc: String) -> (timed: [(time: Double, text: String)], plain: [String], offset: Double) {
         var timed: [(time: Double, text: String)] = [], plain: [String] = [], offset = 0.0
         for raw in lrc.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
             let range = NSRange(line.startIndex..., in: line)
             if let match = tag.firstMatch(in: line, range: range), let name = Range(match.range(at: 1), in: line), let value = Range(match.range(at: 2), in: line) {
-                if line[name].lowercased() == "offset", let milliseconds = Double(line[value].trimmingCharacters(in: .whitespaces)) { offset = milliseconds / 1000 }
+                // An offset no lyric sheet means (`inf`, `nan`, hours) would move every line off the song.
+                if line[name].lowercased() == "offset", let milliseconds = Double(line[value].trimmingCharacters(in: .whitespaces)),
+                   milliseconds.isFinite { offset = min(max(milliseconds / 1000, -120), 120) }
                 continue
             }
             var times: [Double] = [], end = line.startIndex
@@ -221,6 +287,13 @@ public protocol MusicLyricsSource: Sendable {
 
 extension QQMusicCatalog: MusicLyricsSource {
     public func lyrics(songID: String) async throws -> MusicLyrics? {
+        do {
+            // The MID lookup and native download share a budget, leaving time for the LRC fallback.
+            if let native = try await MusicHTTP.withTimeout(3, { try await self.qrcLyrics(songID: songID) }) { return native }
+        } catch {
+            if Task.isCancelled || MusicProviderError(error) == .cancelled { throw MusicProviderError.cancelled }
+        }
+        try Task.checkCancellation()
         let url = MusicHTTP.url("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg", [("songmid", songID), ("format", "json"), ("nobase64", "1")])
         return Self.parseLyrics(try await MusicHTTP.json(transport, MusicHTTP.request(url, timeout: Self.timeout, headers: ["Referer": "https://y.qq.com/"]), timeout: Self.timeout))
     }
@@ -228,27 +301,43 @@ extension QQMusicCatalog: MusicLyricsSource {
     static func parseLyrics(_ json: JSONValue) -> MusicLyrics? {
         guard (json["retcode"]?.int ?? json["code"]?.int ?? 0) == 0, let lyric = json["lyric"]?.string else { return nil }
         let translation = json["trans"]?.string.flatMap { $0.isEmpty ? nil : MusicText.entities($0) }
-        return MusicLyrics.parse(MusicText.entities(lyric), translation: translation, platform: .qq)
+        let romanization = json["roma"]?.string.flatMap { $0.isEmpty ? nil : MusicText.entities($0) }
+        return MusicLyrics.parse(MusicText.entities(lyric), translation: translation, platform: .qq)?.addingRomanization(romanization)
     }
 }
 
 extension NeteaseMusicCatalog: MusicLyricsSource {
     public func lyrics(songID: String) async throws -> MusicLyrics? {
-        // yv/ytv add word timing (yrc) and its translation to the same answer; lrc stays as it was (#4424).
-        Self.parseLyrics(try await neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric", [
-            ("id", songID), ("lv", "1"), ("tv", "1"), ("yv", "1"), ("ytv", "1"),
+        do {
+            // YRC is served by v1; keep time for legacy LRC within the loader's six-second deadline.
+            let native = try await MusicHTTP.withTimeout(3) {
+                let json = try await self.neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric/v1", [
+                    ("id", songID), ("cp", "false"), ("lv", "0"), ("tv", "0"), ("rv", "0"), ("kv", "0"),
+                    ("yv", "0"), ("ytv", "0"), ("yrv", "0"),
+                ]))
+                return Self.parseLyrics(json)
+            }
+            if let native { return native }
+        } catch {
+            if Task.isCancelled || MusicProviderError(error) == .cancelled { throw MusicProviderError.cancelled }
+        }
+        try Task.checkCancellation()
+        return Self.parseLyrics(try await neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric", [
+            ("id", songID), ("lv", "1"), ("tv", "1"), ("rv", "1"),
         ])))
     }
 
     static func parseLyrics(_ json: JSONValue) -> MusicLyrics? {
         guard json["nolyric"]?.string != "true" else { return nil }
         let translation = json[path: "tlyric", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        let romanization = json[path: "romalrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         if let yrc = json[path: "yrc", "lyric"]?.string,
            let timed = MusicLyrics.parseYRC(yrc, platform: .netease) {
             return timed.addingTranslation(json[path: "ytlrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? translation)
+                .addingRomanization(json[path: "yromalrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? romanization)
         }
         guard let lyric = json[path: "lrc", "lyric"]?.string else { return nil }
-        return MusicLyrics.parse(lyric, translation: translation, platform: .netease)
+        return MusicLyrics.parse(lyric, translation: translation, platform: .netease)?.addingRomanization(romanization)
     }
 }
 
@@ -259,16 +348,20 @@ public struct MusicLyricsLoader: Sendable {
     /// Looks up a track no lyrics catalog lists, such as a music extension's own song, by title and artist (#1058).
     let companions: MusicCompanionFinder?
     let online: MusicOnlineTTMLSource?
-    public init(sources: [any MusicLyricsSource], companions: MusicCompanionFinder? = nil) {
-        self.sources = sources; self.companions = companions; self.online = nil
+    /// The listener's own lyrics server (#2026), when one is set and switched on.
+    let api: MusicLyricsAPISource?
+    public init(sources: [any MusicLyricsSource], companions: MusicCompanionFinder? = nil, api: MusicLyricsAPISource? = nil) {
+        self.sources = sources; self.companions = companions; self.online = nil; self.api = api
     }
     public init(transport: MusicTransport = URLSessionMusicTransport(),
-                onlineSettings: MusicOnlineTTMLSettings = .load(), onlineCache: MusicOnlineTTMLCache = .shared) {
+                onlineSettings: MusicOnlineTTMLSettings = .load(), onlineCache: MusicOnlineTTMLCache = .shared,
+                apiSettings: MusicLyricsAPISettings = .load()) {
         let sources: [any MusicLyricsSource] = [QQMusicCatalog(transport: transport), NeteaseMusicCatalog(transport: transport)]
         let catalogs = MusicSearchModel.defaultCatalogs(transport: transport).filter { catalog in sources.contains { $0.platform == catalog.platform } }
         self.sources = sources
         self.companions = MusicCompanionFinder(catalogs: catalogs)
         self.online = MusicOnlineTTMLSource(settings: onlineSettings, transport: transport, cache: onlineCache)
+        self.api = apiSettings.isActive ? MusicLyricsAPISource(settings: apiSettings, transport: transport) : nil
     }
 
     /// With a callback, catalog lyrics are reported while online TTML loads. The callback runs at most once,
@@ -301,8 +394,14 @@ public struct MusicLyricsLoader: Sendable {
     private enum LoadResult: Sendable { case online(MusicLyrics?), catalog(MusicLyrics?) }
 
     /// Separate from the catalog load so the player can show catalog lyrics while the optional TTML is fetched.
+    /// Word-timed TTML wins; the listener's own lyrics server (#2026) is asked at the same time and comes next,
+    /// ahead of the catalogs' lyrics, which its timed lyrics replace once it answers. Untimed text from it never
+    /// replaces timed lyrics, so it is left out here.
     public func onlineLyrics(for track: MusicTrack, playing platform: MusicPlatform?) async -> MusicLyrics? {
-        await online?.lyrics(for: track, playing: platform)
+        guard let api else { return await online?.lyrics(for: track, playing: platform) }
+        async let own = api.lyrics(for: track, playing: platform)
+        if let ttml = await online?.lyrics(for: track, playing: platform) { return ttml }
+        return await own.flatMap { $0.synced ? $0 : nil }
     }
 
     public func catalogLyrics(for track: MusicTrack, playing platform: MusicPlatform?) async -> MusicLyrics? {

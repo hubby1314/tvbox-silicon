@@ -25,12 +25,38 @@ private func song(_ title: String, _ id: String, duration: Double = 200) -> Musi
     #expect(lyrics.lines[1].translation == "The little yellow flowers")
     // "//" marks an untranslated line.
     #expect(lyrics.lines[2].translation == nil)
+    // A translation file carrying the same [offset:] as the original still matches: its stamps are in the
+    // original's stamp space, so the offset must not be applied to them a second time.
+    let sameOffset = try #require(MusicLyrics.parse(lrc, translation: "[offset:500]\n[00:29.50]The little yellow flowers", platform: .qq))
+    #expect(sameOffset.lines[1].translation == "The little yellow flowers")
+    // A line stamped before the offset clamps to 0; its translation still matches by the raw stamp.
+    let early = try #require(MusicLyrics.parse("[offset:500]\n[00:00.00]第一句\n[00:10.00]第二句",
+                                                translation: "[offset:500]\n[00:00.00]First line", platform: .qq))
+    #expect(early.lines.first?.translation == "First line")
+    // An offset no lyric sheet means leaves the stamps where they are.
+    let absurd = try #require(MusicLyrics.parse("[offset:1e400]\n[00:10.00]第一句", platform: .qq))
+    #expect(absurd.lines.first?.time == 10)
     #expect(lyrics.index(at: 10) == nil && lyrics.index(at: 28) == 0 && lyrics.index(at: 29.1) == 1 && lyrics.index(at: 39.6) == 3 && lyrics.index(at: 500) == 5)
     #expect(MusicLyrics.isCredit("作词 : Taylor Swift/Liz Rose") && !MusicLyrics.isCredit("故事的小黄花") && !MusicLyrics.isCredit("Love Story"))
 
     let plain = try #require(MusicLyrics.parse("第一句\n\n第二句", platform: .netease))
     #expect(!plain.synced && plain.lines.map(\.text) == ["第一句", "第二句"] && plain.index(at: 5) == nil)
     #expect(MusicLyrics.parse("[ti:x]\n[00:01.00]", platform: .qq) == nil)
+}
+
+// #5785: a catalog's instrumental placeholder is no lyrics, not a sung line.
+@Test func instrumentalPlaceholdersAreNoLyrics() throws {
+    #expect(MusicLyrics.parse("[00:00.00]纯音乐，请欣赏", platform: .netease) == nil)
+    #expect(MusicLyrics.parse("[00:00.00]此歌曲为没有填词的纯音乐，请您欣赏", platform: .qq) == nil)
+    #expect(MusicLyrics.parse("[00:00.00]純音樂，請欣賞", platform: .netease) == nil)
+    #expect(MusicLyrics.parse("纯音乐，请欣赏", platform: .netease) == nil)
+    // Credits around the placeholder don't make it lyrics.
+    #expect(MusicLyrics.parse("[00:00.00]曲名 - 作者\n[00:01.00]作曲：作者\n[00:02.00]纯音乐，请欣赏", platform: .qq) == nil)
+    #expect(MusicLyrics.parseQRC("[0,1000]此歌曲为没有填词的纯音乐，请您欣赏(0,1000)", platform: .qq) == nil)
+    #expect(MusicLyrics.parseYRC("[0,1000](0,1000,0)纯音乐，请欣赏", platform: .netease) == nil)
+    // The placeholder beside a sung line is a lyric sheet, kept as it is.
+    let sung = try #require(MusicLyrics.parse("[00:00.00]纯音乐，请欣赏\n[00:05.00]第一句", platform: .netease))
+    #expect(sung.lines.map(\.text) == ["纯音乐，请欣赏", "第一句"])
 }
 
 @Test func lyricsExposePlainTextForNowPlaying() throws {

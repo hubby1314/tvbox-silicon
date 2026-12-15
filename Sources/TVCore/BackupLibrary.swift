@@ -54,8 +54,11 @@ import Foundation
         var backup = ProfileBackup(id: profile.id, name: profile.name)
         backup.subscriptions = subscriptions
         backup.importedFiles = Self.importedTexts(subscriptions.map(\.address))
-        backup.favorites = favorites.items
+        backup.favorites = favorites.items.filter { !$0.isOwnSong }
+        let own = favorites.items.compactMap { item -> MusicTrack? in if case .music(let track) = item, track.isOwn { track } else { nil } }
+        if !own.isEmpty { backup.ownSongs = own; backup.favoritesOrder = favorites.items.map(\.key) }
         backup.musicCollections = favorites.musicCollections
+        backup.musicArtists = favorites.musicArtists
         backup.playlists = playlists.playlists
         backup.history = history.entries
         backup.followedShows = followedShows.shows
@@ -71,6 +74,7 @@ import Foundation
         backup.watchNowHidden = watchNow.hiddenSections
         backup.sourceGroups = folders.folders
         backup.settings = BackupSettings.read(defaults, keys: BackupSettings.profileKeys)
+        backup.settingsKeys = BackupSettings.profileKeys.keys.sorted()
         return backup
     }
 
@@ -79,8 +83,12 @@ import Foundation
     public func restore(_ backup: ProfileBackup, subscriptions local: [SubscriptionEntry], mode: BackupMode) -> [SubscriptionEntry] {
         // A file the list names arrives before the list does, so loading it finds the file.
         ImportedFiles.adopt(backup.importedFiles)
-        favorites.restore(BackupMerge.apply(mode, local: favorites.items, backup: backup.favorites, key: \.key),
-                          collections: BackupMerge.apply(mode, local: favorites.musicCollections, backup: backup.musicCollections, key: \.id))
+        // Own songs come back among the others where they were; a backup without them leaves this device's.
+        let saved = backup.ownSongs.map { Favorites.interleave(backup.favorites.filter { !$0.isOwnSong }, own: $0.map { .music($0) }, order: backup.favoritesOrder ?? []) }
+            ?? Favorites.interleave(backup.favorites, own: favorites.items.filter(\.isOwnSong), order: favorites.items.map(\.key))
+        favorites.restore(BackupMerge.apply(mode, local: favorites.items, backup: saved, key: \.key),
+                          collections: BackupMerge.apply(mode, local: favorites.musicCollections, backup: backup.musicCollections, key: \.id),
+                          artists: backup.musicArtists.map { BackupMerge.apply(mode, local: favorites.musicArtists, backup: $0, key: \.id) })
         playlists.restore(BackupMerge.apply(mode, local: playlists.playlists, backup: backup.playlists, key: \.id))
         followedShows.restore(BackupMerge.apply(mode, local: followedShows.shows, backup: backup.followedShows, key: \.key))
         followedTitles.restore(BackupMerge.apply(mode, local: followedTitles.titles, backup: backup.followedTitles, key: \.key))
@@ -111,7 +119,8 @@ import Foundation
             let groups = mode == .replace ? backupGroups : SourceFolders.merged(folders.folders, backupGroups)
             if groups != folders.folders { folders.adopt(groups); folders.onChange?() }
         }
-        BackupSettings.write(backup.settings, to: defaults, keys: BackupSettings.profileKeys, mode: mode)
+        BackupSettings.write(backup.settings, to: defaults, keys: BackupSettings.profileKeys, mode: mode,
+                             covered: backup.settingsKeys.map(Set.init) ?? BackupSettings.legacyProfileKeys)
         // A subscription in both keeps this device's name and switch: neither says which changed last.
         return BackupMerge.apply(mode, local: local, backup: backup.subscriptions, key: \.address)
     }
@@ -143,10 +152,10 @@ public struct BackupReport: Sendable, Equatable {
     public init() {}
 }
 
-/// The sources added for the whole app (music, books, comics, live plugins) and the Cloud Files servers.
+/// The sources added for the whole app (music, books, comics, live plugins, subtitles) and the Cloud Files servers.
 public enum BackupSources {
     /// Reads them into `document`. Off the main thread: it reads every script file.
-    public static func snapshot(into document: inout BackupDocument) {
+    public static func snapshot(into document: inout BackupDocument) async {
         document.servers = AListServers.load().map(BackupServer.init)
         let lx = LXSourceLibrary.shared
         document.musicSources = lx.sources.map { source in
@@ -157,7 +166,7 @@ public enum BackupSources {
             BackupScript(name: item.name, origin: item.origin, enabled: item.enabled, script: text(extensions.file(item.id)))
         }
         let books = NovelSources.shared
-        document.bookLists = books.lists.map { BackupBookList(address: $0.address, name: $0.name) }
+        document.bookLists = bookLists(of: books)
         var switches: [String: Bool] = [:]
         for source in books.all {
             let on = books.isEnabled(source)
@@ -165,7 +174,7 @@ public enum BackupSources {
         }
         document.bookSwitches = switches
         let comics = MangaSources.shared
-        document.comicRepositories = comics.repositories
+        document.comicRepositories = comics.namedRepositories
         document.comicSources = comics.installed.map { source in
             BackupScript(name: source.name, key: source.key, origin: source.origin, script: try? comics.code(source.key))
         }
@@ -173,6 +182,18 @@ public enum BackupSources {
         document.livePlugins = LivePlugins.shared.installed.map(BackupLivePlugin.init)
         // A self-hosted server's private token sits in its path; like every other secret it stays out of the file.
         document.danmakuServers = DanmakuService.servers().filter { !DanmakuService.carriesToken($0) }
+        document.subtitleSources = await subtitleScripts(of: .shared)
+    }
+
+    /// The subtitle sources for a backup (#6073): the app's own by key with their switch (their script ships with
+    /// the app), added ones with their script. Their keys are in the Keychain and never reach the file.
+    static func subtitleScripts(of library: SubtitleSourceLibrary) async -> [BackupScript] {
+        var scripts: [BackupScript] = []
+        for item in await library.items() {
+            scripts.append(BackupScript(name: item.name, key: item.id, origin: item.origin, enabled: item.enabled,
+                                        script: item.builtIn ? nil : await library.keptScript(for: item.id)))
+        }
+        return scripts
     }
 
     private static func text(_ file: URL) -> String? {
@@ -189,6 +210,7 @@ public enum BackupSources {
         await restoreComics(document, mode: mode, report: &report)
         await restoreLivePlugins(document, mode: mode, report: &report)
         restoreDanmakuServers(document, mode: mode, report: &report)
+        await restoreSubtitleSources(document, mode: mode, report: &report)
     }
 
     static func restoreServers(_ servers: [BackupServer], mode: BackupMode, report: inout BackupReport) {
@@ -249,12 +271,24 @@ public enum BackupSources {
         if mode == .replace { for item in extensions.extensions where !kept.contains(item.id) { extensions.remove(item.id) } }
     }
 
-    static func restoreBooks(_ document: BackupDocument, mode: BackupMode, report: inout BackupReport) async {
-        let books = NovelSources.shared
+    /// The book source lists for a backup: each list's address and name, and the text of a list added from a file.
+    static func bookLists(of books: NovelSources) -> [BackupBookList] {
+        books.lists.map { list in
+            BackupBookList(address: list.address, name: list.name,
+                           text: ImportedFiles.isImported(list.address.absoluteString) ? text(books.file(list.address)) : nil)
+        }
+    }
+
+    static func restoreBooks(_ document: BackupDocument, mode: BackupMode, report: inout BackupReport, books: NovelSources = .shared) async {
         let listed = Set(books.lists.map(\.address))
         for list in document.bookLists where !listed.contains(list.address) {
             do {
-                _ = try await books.refresh(list.address, name: list.name)
+                // A list added from a file comes back from its text in the backup; the others are downloaded again.
+                if let text = list.text {
+                    try books.add(list.address, data: Data(text.utf8), name: list.name)
+                } else {
+                    _ = try await books.refresh(list.address, name: list.name)
+                }
                 report.sources += 1
             } catch {
                 report.failed.append(list.name ?? NovelSources.title(of: list.address))
@@ -270,7 +304,7 @@ public enum BackupSources {
 
     static func restoreComics(_ document: BackupDocument, mode: BackupMode, report: inout BackupReport) async {
         let comics = MangaSources.shared
-        for repository in document.comicRepositories where !comics.repositories.contains(repository) { comics.addRepository(repository) }
+        for repository in document.comicRepositories { comics.addRepository(repository.address, name: repository.name) }
         let installed = Set(comics.installed.map(\.key))
         for item in document.comicSources where !installed.contains(item.key ?? "") {
             guard let code = await script(item) else { report.failed.append(item.name); continue }
@@ -282,7 +316,7 @@ public enum BackupSources {
             }
         }
         if mode == .replace {
-            let repositories = Set(document.comicRepositories), keys = Set(document.comicSources.compactMap(\.key))
+            let repositories = Set(document.comicRepositories.map(\.address)), keys = Set(document.comicSources.compactMap(\.key))
             for repository in comics.repositories where !repositories.contains(repository) { comics.removeRepository(repository) }
             for source in comics.installed where !keys.contains(source.key) { await comics.remove(source.key) }
         }
@@ -320,6 +354,38 @@ public enum BackupSources {
             report.sources += merged.filter { !local.contains($0) }.count
         } catch {
             Diagnostics.shared.failure("backup", "restore danmaku servers", error)
+        }
+    }
+
+    /// The subtitle sources (#6073). One already here keeps its keys: Merge only turns it on when the backup had
+    /// it on, Replace takes the backup's switch. An older backup has none and leaves this device's as they are.
+    static func restoreSubtitleSources(_ document: BackupDocument, mode: BackupMode, report: inout BackupReport,
+                                       library: SubtitleSourceLibrary = .shared) async {
+        guard let backup = document.subtitleSources else { return }
+        let existing = await library.items()
+        var kept = Set<String>(), seen = Set<String>()
+        for item in backup {
+            if let key = item.key {
+                guard seen.insert(key).inserted else { continue }
+                if let here = existing.first(where: { $0.id == key }) {
+                    kept.insert(here.id)
+                    if mode == .replace { await library.setEnabled(here.id, item.enabled) }
+                    else if item.enabled && !here.enabled { await library.setEnabled(here.id, true) }
+                    continue
+                }
+            }
+            guard let script = await script(item) else { report.failed.append(item.name); continue }
+            do {
+                let added = try await library.add(script: script, origin: item.origin)
+                if !item.enabled { await library.setEnabled(added.id, false) }
+                kept.insert(added.id)
+                report.sources += 1
+            } catch {
+                report.failed.append(item.name)
+            }
+        }
+        if mode == .replace {
+            for item in await library.items() where !item.builtIn && !kept.contains(item.id) { await library.remove(item.id) }
         }
     }
 

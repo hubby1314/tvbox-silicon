@@ -34,6 +34,7 @@ struct PhoneTabs: Equatable {
     }
     static let standard = PhoneTabs(bar: [.home, .discover, .live, .search], more: [.music, .manga, .novels, .sites, .files, .history, .favorites, .downloads, .incognito, .messages, .settings])
     /// The iPad sidebar's order until the viewer arranges it. Messages is left out: only the phone lists it.
+    /// RSS (#6035) is not among them: it lives on the Sources page.
     static let sidebarStandard: [AppSection] = [.home, .discover, .live, .music, .manga, .novels, .search, .sites, .files, .history, .favorites, .downloads, .incognito, .settings]
     var bar: [AppSection]
     var more: [AppSection]
@@ -56,7 +57,8 @@ struct PhoneTabs: Equatable {
 
     init(stored: String) {
         let halves = stored.split(separator: "|", omittingEmptySubsequences: false).map {
-            $0.split(separator: ",").compactMap { AppSection(rawValue: String($0)) }.filter { $0 != .more }
+            // RSS was a section of its own until it moved into Sources: an order saved then still reads, without it.
+            $0.split(separator: ",").compactMap { AppSection(rawValue: String($0)) }.filter { $0 != .more && $0 != .rss }
         }
         guard halves.count == 2, !halves[0].isEmpty else { self = .standard; return }
         let trimmed = stored.split(separator: "|").first?.split(separator: ",").last.map(String.init) == AppSection.more.rawValue
@@ -69,6 +71,10 @@ struct PhoneTabs: Equatable {
         for section in halves[0] + halves[1] + Self.standard.more + Self.standard.bar where !bar.contains(section) && !more.contains(section) {
             more.append(section)
         }
+        // A bar that held RSS keeps its number of tabs: the first section in More takes RSS's place, rather than the
+        // bar reading as one the viewer trimmed.
+        let barHeldRSS = stored.split(separator: "|").first?.split(separator: ",").contains(Substring(AppSection.rss.rawValue)) == true
+        if barHeldRSS, bar.count < Self.wideBarSlots, !more.isEmpty { bar.append(more.removeFirst()) }
         self.init(bar: bar, more: more, trimmed: trimmed)
     }
 
@@ -98,6 +104,7 @@ extension AppSection {
         case .music, .nowPlaying: Color(red: 1.0, green: 0.34, blue: 0.56)
         case .manga: Color(red: 1.0, green: 0.58, blue: 0.0)
         case .novels: Color(red: 0.20, green: 0.70, blue: 0.48)
+        case .rss: Color(red: 0.95, green: 0.45, blue: 0.10)
         case .search: Color(red: 0.36, green: 0.60, blue: 1.0)
         case .sites: Color(red: 0.60, green: 0.46, blue: 1.0)
         case .history: Brand.amber
@@ -121,6 +128,7 @@ extension AppSection {
         case .music, .nowPlaying: "k-music-pink"
         case .manga: "k-book-open-orange"
         case .novels: "k-book-green"
+        case .rss: "k-rss-orange"
         case .search: "k-search-blue"
         case .sites: "k-grid-violet"
         case .history: "k-history-amber"
@@ -308,9 +316,20 @@ struct MoreView: View {
         case .sites: store.subscription.map { store.orderedSites($0).count }
         case .history: store.visibleHistory.count
         case .favorites: store.visibleFavorites.count
-        case .downloads: DownloadLibrary.shared.items.count
+        case .downloads:
+            // The Offline Cache page counts videos, songs and comic chapters together. The More tile used to
+            // show only videos, so a cache holding just one downloaded song read as 0 (#6195).
+            DownloadLibrary.shared.items.count + MusicDownloadLibrary.shared.items.count + Self.cachedComics
         default: nil
         }
+    }
+
+    private static var cachedComics: Int {
+        #if os(tvOS)
+        0
+        #else
+        ComicDownloadLibrary.shared.items.count
+        #endif
     }
 }
 
@@ -363,7 +382,8 @@ private struct MoreTile: View {
                     Text(version).font(.subheadline.weight(.medium)).monospacedDigit()
                         .foregroundStyle(.secondary).lineLimit(1)
                 } else if let count {
-                    Text(count, format: .number)
+                    // Five figures don't fit beside the icon, and RSS unread counts reach them: "10K", not "10,0…".
+                    Text(count, format: count < 10_000 ? .number : .number.notation(.compactName))
                         .font(.system(size: 26, weight: .bold, design: .rounded))
                         .monospacedDigit().lineLimit(1)
                         .foregroundStyle(.primary)
@@ -403,7 +423,7 @@ struct EditTabBarRow: View {
         // Pushed onto Settings' path like the rows around it, so it comes in from the side as they do (#355). Not
         // `navigationDestination(isPresented:)`: on a row of Settings' lazy Form that modifier isn't reliably seen,
         // and its page isn't on the path, so picking another sidebar section left it on top (see `Route`).
-        SettingsLinkRow(symbol: "arrow.up.arrow.down", title: L10n.text("Edit Tab Bar"),
+        SettingsLinkRow(symbol: "arrow.up.arrow.down", tint: .teal, title: L10n.text("Edit Tab Bar"),
                         subtitle: L10n.text("Choose your tabs and their order.")) { editor }
             #if DEBUG
             // `-qaEditTabs 1` opens the editor for screenshots once Settings is shown; once, since coming back to

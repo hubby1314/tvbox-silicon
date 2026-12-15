@@ -26,6 +26,8 @@ struct DiscoverDetailView: View {
     @State private var seasonsShown = false
     @State private var trailerShown = false
     @State private var searchShown = false
+    /// Recommend this title with a note (signed in; not on Apple TV).
+    @State private var recommendShown = false
     @State private var still: DiscoverStill?
     @State private var episode: DiscoverEpisode?
     /// The latest season's air dates while it airs (#1186).
@@ -33,6 +35,12 @@ struct DiscoverDetailView: View {
     @State private var airCalendarShown = false
     /// The title on the viewer's sources, searched while the page is on screen.
     @State private var sources: DiscoverSources?
+    #if !os(tvOS)
+    /// The Copy Title button hides until the title is tapped, then fades away by itself.
+    @State private var copyShown = false
+    @State private var titleCopied = false
+    @State private var copyReset: Task<Void, Never>?
+    #endif
     #if os(tvOS)
     @State private var tvScrolled = false
     @State private var tvOverviewShown = false
@@ -43,11 +51,12 @@ struct DiscoverDetailView: View {
     /// With Settings › Keep the Source's Own Intro on, the source's own leads and TMDB's is the fallback (#3381).
     @AppStorage(TMDBMatch.introKey) private var keepsSourceIntro = false
     private var overview: String {
+        // Shown in the app's script (`ContentText`), whichever of TMDB or the source wrote it.
         let source = sources?.chosen?.video.synopsis ?? ""
-        if keepsSourceIntro, !source.isEmpty { return source }
+        if keepsSourceIntro, !source.isEmpty { return ContentText.display(source) }
         let tmdb = details?.overview ?? item.overview
-        if !tmdb.isEmpty { return tmdb }
-        return source
+        if !tmdb.isEmpty { return ContentText.display(tmdb) }
+        return ContentText.display(source)
     }
     private var dark: Bool { model.paint?.isDark ?? true }
     /// The name Search Sources and the page's search look the title up by: Douban's when the card was Douban's (#2744),
@@ -120,8 +129,20 @@ struct DiscoverDetailView: View {
         let choiceKey = doubanChoiceKey
         page
         .modifier(DiscoverSearchPresentation(isPresented: $searchShown))
-        .onAppear { onScreen = true; startSources() }
-        .onDisappear { onScreen = false; stopSources() }
+        .onAppear {
+            onScreen = true
+            // The season last opened for this show, unless the card this page came from named one (#4726).
+            if seasonNumber == nil, doubanItem?.season == nil, let remembered = TitleChoice.season(for: item.key) {
+                seasonNumber = remembered
+            }
+            startSources()
+        }
+        .onDisappear {
+            onScreen = false; stopSources()
+            #if !os(tvOS)
+            copyReset?.cancel(); copyShown = false; titleCopied = false
+            #endif
+        }
         .task(id: item.key) { await model.load(item) }
         .task(id: item.key) {
             guard doubanItem == nil else { return }
@@ -155,6 +176,11 @@ struct DiscoverDetailView: View {
         // title's other sources until it closes: their plugins ran flat out under the video and warmed the phone (#1428).
         .onChange(of: store.playing == nil) { _, idle in if idle { startSources() } else { stopSources() } }
         .task(id: catalogSeason) { await loadSeason() }
+        // The season the page shows is the one this show opens on next time: the viewer's pick, or the one remembered
+        // as the page appeared (#4726).
+        .onChange(of: seasonNumber) { _, season in
+            if let season { TitleChoice.remember(season: season, for: item.key) }
+        }
         .task(id: details?.id) { await loadAiring() }
         #if DEBUG
         .task(id: details?.id) {
@@ -164,14 +190,21 @@ struct DiscoverDetailView: View {
             try? await Task.sleep(for: .seconds(delay))
             if !Task.isCancelled { DiscoverFollowing.toggle(followItem, in: store) }
         }
+        .task(id: details?.id) {
+            // QA: -qaRecommend 1 opens Recommend once the details load.
+            if details != nil, UserDefaults.standard.bool(forKey: "qaRecommend") { recommendShown = true }
+        }
         #endif
         .modifier(DiscoverAirCalendarPresentation(isPresented: $airCalendarShown, schedule: airing, show: followItem))
+        #if !os(tvOS)
+        .sheet(isPresented: $recommendShown) { RecommendSheet(item: followItem) }
+        #endif
         .modifier(DiscoverToastHost(active: !airCalendarShown))
         .sheet(isPresented: $overviewShown) {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        Text(details?.name ?? item.name).font(.title2.bold())
+                        Text(ContentText.display(details?.name ?? item.name)).font(.title2.bold())
                         if let tagline = details?.tagline, !tagline.isEmpty { Text(tagline).font(.headline).foregroundStyle(.secondary) }
                         Text(overview).font(.body).lineSpacing(5).selectable()
                     }.padding(24)
@@ -289,9 +322,21 @@ struct DiscoverDetailView: View {
                     .accessibilityLabel(L10n.text("Search Catalog"))
                     .accessibilityIdentifier("discover.detail.search")
                 #if !os(tvOS)
-                ShareLink(item: details?.link ?? URL(string: "https://www.themoviedb.org/\(item.mediaType.rawValue)/\(item.id)")!) {
-                    Image(systemName: "square.and.arrow.up")
-                }.accessibilityLabel(L10n.text("Share"))
+                // One Share button: signed in, its menu has Recommend (a note, a link and a picture) and the TMDB link.
+                let link = details?.link ?? URL(string: "https://www.themoviedb.org/\(item.mediaType.rawValue)/\(item.id)")!
+                if AccountStore.shared.signedIn {
+                    Menu {
+                        Button { recommendShown = true } label: { Label(L10n.text("Recommend"), menuIcon: "quote.bubble") }
+                            .accessibilityIdentifier("discover.detail.recommend")
+                        ShareLink(item: link) { Label(L10n.text("Share Link"), menuIcon: "link") }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel(L10n.text("Share"))
+                    .accessibilityIdentifier("discover.detail.share")
+                } else {
+                    ShareLink(item: link) { Image(systemName: "square.and.arrow.up") }.accessibilityLabel(L10n.text("Share"))
+                }
                 #endif
             }
         }
@@ -307,11 +352,17 @@ struct DiscoverDetailView: View {
                         .frame(width: min(width * 0.82, 440), height: 116)
                         .accessibilityLabel(details?.name ?? item.name)
                 } else {
-                    Text(details?.name ?? item.name).font(.system(size: 38, weight: .semibold))
+                    Text(ContentText.display(details?.name ?? item.name)).font(.system(size: 38, weight: .semibold))
                         .multilineTextAlignment(.center).lineLimit(3).minimumScaleFactor(0.6)
                         .frame(minHeight: 70)
                 }
             }
+            #if !os(tvOS)
+            .contentShape(Rectangle())
+            .onTapGesture { toggleCopy() }
+            .overlay(alignment: .top) { copyTitleButton.offset(y: -14) }
+            .accessibilityAction(named: L10n.text("Copy Title")) { copyTitle() }
+            #endif
             Text(metadata).font(.system(size: 13)).multilineTextAlignment(.center).opacity(0.88)
             HStack(spacing: 12) {
                 sourceButton
@@ -331,6 +382,8 @@ struct DiscoverDetailView: View {
                     .contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("discover.detail.overview")
             ratings(size: 15)
+            // Who watched it: the latest faces, opening the Audience page.
+            AudienceRow(item: followItem)
             if model.loading, details == nil { ProgressView().padding(10) }
         }
         .padding(.horizontal, 20).padding(.bottom, 0)
@@ -339,6 +392,53 @@ struct DiscoverDetailView: View {
         #endif
         .frame(maxWidth: .infinity)
     }
+
+    #if !os(tvOS)
+    private var plainTitle: String {
+        let name = details?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return ContentText.display(name.isEmpty ? item.name : name)
+    }
+
+    /// A small pill over the title, there only after the title is tapped.
+    @ViewBuilder private var copyTitleButton: some View {
+        if copyShown {
+            Button { copyTitle() } label: {
+                Label(titleCopied ? L10n.text("Copied") : L10n.text("Copy Title"),
+                      systemImage: titleCopied ? "checkmark" : "doc.on.doc")
+                    .font(.footnote.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 7)
+                    .glassSurface(.regular, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("discover.detail.copyTitle")
+            .transition(.opacity)
+        }
+    }
+
+    private func scheduleHide(after seconds: Double) {
+        copyReset?.cancel()
+        copyReset = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) { copyShown = false; titleCopied = false }
+        }
+    }
+
+    private func toggleCopy() {
+        if copyShown { copyReset?.cancel(); withAnimation(.easeOut(duration: 0.25)) { copyShown = false; titleCopied = false } }
+        else { withAnimation(.easeOut(duration: 0.2)) { copyShown = true }; scheduleHide(after: 4) }
+    }
+
+    private func copyTitle() {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(plainTitle, forType: .string)
+        #else
+        UIPasteboard.general.string = plainTitle
+        #endif
+        withAnimation { copyShown = true; titleCopied = true }
+        scheduleHide(after: 1.5)
+    }
+    #endif
 
     /// The title's scores as logo badges on one line (`RatingBadgeRow`): Douban's (the picked season's), then the other
     /// sites' that came with TMDB's details. A Douban score matched to the wrong title is put right from its menu (#2898).
@@ -351,7 +451,7 @@ struct DiscoverDetailView: View {
                 .accessibilityIdentifier(doubanScore == nil ? "rating.\(item.key)" : "rating.douban.\(item.key)")
                 #if !os(tvOS)
                 .contextMenu {
-                    if doubanScore != nil { Button(L10n.text("Match Douban Title"), systemImage: "link") { editingDouban = true } }
+                    if doubanScore != nil { Button(L10n.text("Match Douban Title"), menuIcon: "link") { editingDouban = true } }
                 }
                 #endif
             // A match with too few ratings has no score (#2901): the page showed nothing different
@@ -499,7 +599,7 @@ struct DiscoverDetailView: View {
         Menu {
             ForEach(seasons, id: \.number) { value in
                 Button { seasonNumber = value.number } label: {
-                    if current == value.number { Label(value.name, systemImage: "checkmark") } else { Text(value.name) }
+                    if current == value.number { Label(value.name, menuIcon: "checkmark") } else { Text(value.name) }
                 }
             }
         } label: {
@@ -738,7 +838,13 @@ struct DiscoverDetailView: View {
             let value = try await TMDBMatch.details(item.mediaType, id: item.id, season: nil)
             guard !Task.isCancelled else { return }
             details = value
-            if let poster = value.heroPoster ?? item.poster { paint = await DiscoverPainter.shared.paint(poster) }
+            // A cover that fails to load must not leave the page black: try each in order, as Discover's hero does
+            // (#4564), skipping repeats so a failed URL isn't fetched twice.
+            var seen = Set<URL>()
+            for url in [value.heroPoster, item.poster, value.poster, value.backdrop].compactMap({ $0 }) where seen.insert(url).inserted {
+                if let painted = await DiscoverPainter.shared.paint(url) { paint = painted; break }
+                guard !Task.isCancelled else { return }
+            }
         } catch { if !Task.isCancelled { failed = true } }
     }
 }
@@ -872,6 +978,9 @@ private struct DiscoverSeasonPicker: View {
     /// Every source asked has answered.
     private(set) var finished = false
     @ObservationIgnored private let keyword: String
+    /// The title's own id, which its season and source are kept under (#4726), and the source kept there.
+    private let titleKey: String
+    @ObservationIgnored private var rememberedSource: String?
     @ObservationIgnored private var wanted: SourceTitleMatch.Wanted
     @ObservationIgnored private var found: [SourceTitleMatch.Candidate] = []
     /// The Watch Now row's order, by source key: the best match comes from the source highest in it.
@@ -906,6 +1015,8 @@ private struct DiscoverSeasonPicker: View {
     private init(_ item: TMDBCatalog.Item, name: String?) {
         let search = name ?? item.name
         keyword = search
+        titleKey = item.key
+        rememberedSource = TitleChoice.source(for: item.key)
         // Douban's name first, TMDB's kept: a source may list the title under either (#2744).
         wanted = SourceTitleMatch.Wanted(names: [search, item.name, item.originalName], year: item.year)
     }
@@ -930,7 +1041,7 @@ private struct DiscoverSeasonPicker: View {
             // it, and its episodes open in the music player, so those sources are not asked (#2293). Sources
             // left out of search aren't asked here either (#1552).
             search.search(keyword, config: config) { [store] site in
-                store.leftOutOfSearch(site, origin: config.origin) || AudioSources.isCandidate(site)
+                store.leftOutOfSearch(site, origin: config.origin) || AudioSources.isCandidate(site, origin: config.origin)
             }
             // Answered from the model's own cache, the results are in already.
             for result in search.results { absorb(result) }
@@ -949,6 +1060,9 @@ private struct DiscoverSeasonPicker: View {
     func choose(_ candidate: SourceTitleMatch.Candidate) {
         grace?.cancel(); grace = nil
         chosen = candidate
+        // The source the page played from is the one it opens on next time (#4726).
+        rememberedSource = candidate.id
+        TitleChoice.remember(source: candidate.id, for: titleKey)
     }
 
     /// The chosen match's details failed to load, or loaded with no episodes: drop it and let `settle()` pick
@@ -997,17 +1111,24 @@ private struct DiscoverSeasonPicker: View {
     /// The best match shows once nothing can beat it (the title itself, from its year), once every source answered, or
     /// four seconds after the first match, so a slow source doesn't hold the page up. Then it stays: a better match
     /// that comes later goes under Change Source rather than swapping the episodes under the viewer.
+    /// The source last played is chosen as soon as it has the title again (#4726).
     private func settle() {
         let done = pending == 0 && !search.suspended && search.completed >= search.total
         if finished != done { finished = done }
-        guard chosen == nil, let best = matches.first else { return }
-        if done || best.decisive { choose(best); return }
+        guard chosen == nil, let best = preferred() else { return }
+        if done || best.decisive || best.id == rememberedSource { choose(best); return }
         guard grace == nil else { return }
         grace = Task { [weak self] in
             try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, let self, self.chosen == nil, let best = self.matches.first else { return }
+            guard !Task.isCancelled, let self, self.chosen == nil, let best = self.preferred() else { return }
             self.choose(best)
         }
+    }
+
+    /// The source last played for this title, when it has the title again; else the search's best.
+    private func preferred() -> SourceTitleMatch.Candidate? {
+        if let rememberedSource, let match = matches.first(where: { $0.id == rememberedSource }) { return match }
+        return matches.first
     }
 }
 
@@ -1434,7 +1555,7 @@ extension DiscoverDetailView {
                         .frame(width: 600, height: 240, alignment: .bottomLeading)
                         .accessibilityLabel(details?.name ?? item.name)
                 } else {
-                    Text(details?.name ?? item.name).font(.system(size: 76, weight: .bold)).lineLimit(2).minimumScaleFactor(0.6)
+                    Text(ContentText.display(details?.name ?? item.name)).font(.system(size: 76, weight: .bold)).lineLimit(2).minimumScaleFactor(0.6)
                         .frame(maxWidth: 1000, alignment: .bottomLeading)
                 }
             }.shadow(color: .black.opacity(0.4), radius: 12)
@@ -1470,8 +1591,13 @@ extension DiscoverDetailView {
                     Text(overview).font(.system(size: 28)).lineLimit(2).lineSpacing(4)
                     Text(metadata).font(.system(size: 26)).opacity(0.65).lineLimit(1)
                     ratings(size: 28)
+                    AudienceRow(item: followItem)
                     if model.loading, details == nil { ProgressView() }
-                }.frame(maxWidth: 1150, alignment: .leading)
+                }
+                .frame(maxWidth: 1150, alignment: .leading)
+                // The whole column is the section, so Right from the actions finds who watched: it sits below the
+                // actions' foot, and a section only as big as the row itself was never in Right's path.
+                .focusSection()
             }
         }
         .padding(.horizontal, Self.tvGutter)
@@ -1495,7 +1621,7 @@ extension DiscoverDetailView {
             if let url = details?.backdrop ?? item.backdrop { TMDBArtwork(url: url, maxPixels: 2400).opacity(0.35) }
             LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.3)], startPoint: .leading, endPoint: .trailing)
             VStack(alignment: .leading, spacing: 24) {
-                Text(details?.name ?? item.name).font(.system(size: 56, weight: .bold)).lineLimit(2)
+                Text(ContentText.display(details?.name ?? item.name)).font(.system(size: 56, weight: .bold)).lineLimit(2)
                 if let tagline = details?.tagline, !tagline.isEmpty { Text(tagline).font(.system(size: 30, weight: .medium)).opacity(0.7) }
                 Text(overview).font(.system(size: 30)).lineSpacing(6).lineLimit(14)
                 Text(metadata).font(.system(size: 26)).opacity(0.6)

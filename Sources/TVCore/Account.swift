@@ -13,6 +13,8 @@ public struct Account: Codable, Sendable, Equatable {
         /// An email address, @username or name.
         public var label: String
         public var created: Double
+        /// Telegram's numeric user ID (nil for Apple, whose ID stays on the server).
+        public var subject: String?
         public var id: String { provider }
     }
 
@@ -155,6 +157,8 @@ public struct Account: Codable, Sendable, Equatable {
     public var feedback: Feedback
     public var points: Points?
     public var pullRequests: [PullRequest]?
+    /// The SKU IDs of the Pro bought (yingxia-accounts src/skus.ts), e.g. `ifdian-pro-2`.
+    public var skus: [String]?
     public var telegramBot: String?
     /// Paid for Pro, and whether Settings › Supporters lists them; nil from a server from before the list.
     public var supporter: SupporterStatus?
@@ -162,6 +166,22 @@ public struct Account: Codable, Sendable, Equatable {
     public struct SupporterStatus: Codable, Sendable, Equatable {
         public var paid: Bool
         public var shown: Bool
+    }
+
+    /// How others see the person in a title's audience (yingxia-accounts src/social.ts); nil from a server from before.
+    public var social: Social?
+
+    public struct Social: Codable, Sendable, Equatable {
+        /// Their public profile's ID (`Audience.profile`, `Audience.shareURL(person:)`); it never reveals the account. Nil
+        /// from a server from before.
+        public var id: String?
+        /// The picture others see: the uploaded one, else Telegram's public one (through the server); nil for neither.
+        public var avatar: URL?
+        /// Whether what they watch (titles matched on TMDB) shows in those titles' audiences.
+        public var sharing: Bool
+        /// Whether their profile lists what they watched (nil from a server from before: shown).
+        public var history: Bool?
+        public var showsHistory: Bool { history ?? true }
     }
 
     public func has(_ provider: String) -> Bool { identities.contains { $0.provider == provider } }
@@ -224,6 +244,8 @@ public enum AccountService {
         /// Yingxia Pro on TestFlight refused, with the server's reason; `left`: tries after a wrong code; `changeFrom`:
         /// when the address can change.
         case testFlight(String, left: Int? = nil, changeFrom: Double? = nil)
+        /// A recommendation's note refused, with the server's reason (`note_too_long`, `note_link`).
+        case note(String)
 
         public var errorDescription: String? {
             switch self {
@@ -276,6 +298,12 @@ public enum AccountService {
                 case "not_sent": L10n.text("The invitation couldn't be sent right now. Try the same code again in a little while.")
                 default: L10n.text("Couldn't reach the server. Please try again.")
                 }
+            case .note(let reason):
+                switch reason {
+                case "note_too_long": L10n.text("The note is too long. Keep it under %lld characters.", Audience.Recommendation.noteLimit)
+                case "note_link": L10n.text("Notes can't have links or web addresses.")
+                default: L10n.text("Couldn't save this recommendation.")
+                }
             }
         }
     }
@@ -286,7 +314,7 @@ public enum AccountService {
         public let account: Account
     }
 
-    public struct TelegramLogin: Decodable, Sendable, Equatable {
+    public struct TelegramLogin: Codable, Sendable, Equatable {
         public let code: String
         /// t.me/<bot>?start=<code>: opens the bot, whose Start finishes the sign-in.
         public let url: URL
@@ -421,6 +449,86 @@ public enum AccountService {
         return try JSONDecoder().decode(SupporterBody.self, from: data).account
     }
 
+    // The person in titles' audiences (yingxia-accounts src/social.ts).
+
+    /// Uploads the viewer's own picture (a JPEG `ProfileAvatar.prepare` made), so others see it in audiences.
+    public static func uploadAvatar(_ jpeg: Data, token: String) async throws -> Account {
+        var request = URLRequest(url: base.appending(path: "v1/me/avatar"), timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        request.httpBody = jpeg
+        let data: Data, response: URLResponse
+        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+        case 200..<300: return try JSONDecoder().decode(SupporterBody.self, from: data).account
+        case 401: throw Failure.signedOut
+        case 429: throw Failure.tooMany
+        case 503: throw Failure.unavailable
+        default: throw Failure.failed
+        }
+    }
+
+    public static func removeAvatar(token: String) async throws -> Account {
+        let (data, _) = try await call("v1/me/avatar", method: "DELETE", token: token)
+        return try JSONDecoder().decode(SupporterBody.self, from: data).account
+    }
+
+    /// Shares what the person watches in titles' audiences, or stops (which also forgets what was shared).
+    public static func setSharing(_ sharing: Bool, token: String) async throws -> Account {
+        let (data, _) = try await call("v1/me/sharing", json: try JSONEncoder().encode(["sharing": sharing]), token: token)
+        return try JSONDecoder().decode(SupporterBody.self, from: data).account
+    }
+
+    /// Whether the profile others open lists what they watched; off keeps them in audiences.
+    public static func setHistoryShown(_ shown: Bool, token: String) async throws -> Account {
+        let (data, _) = try await call("v1/me/sharing", json: try JSONEncoder().encode(["history": shown]), token: token)
+        return try JSONDecoder().decode(SupporterBody.self, from: data).account
+    }
+
+    /// A title matched on TMDB was watched: `work` is `movie:<id>` or `tv:<show id>`, `progress` in percent.
+    public static func reportWatched(work: String, progress: Double, season: Int?, episode: Int?, token: String) async throws {
+        var object: [String: Any] = ["work": work, "progress": (min(100, max(0, progress)) * 10).rounded() / 10]
+        if let season { object["season"] = season }
+        if let episode { object["episode"] = episode }
+        _ = try await call("v1/me/watched", json: try JSONSerialization.data(withJSONObject: object), token: token)
+    }
+
+    // Recommendations: a title with a note, on the person's profile and at its own web page.
+    private struct RecommendationBody: Decodable { let recommendation: Audience.Recommendation }
+
+    /// Recommends a title (`movie:<id>` or `tv:<id>`) with a note; recommending one again changes its note and keeps its
+    /// ID, so a link already shared shows the new note.
+    public static func recommend(work: String, note: String, token: String) async throws -> Audience.Recommendation {
+        var request = URLRequest(url: base.appending(path: "v1/me/recommendations"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["work": work, "note": String(note.prefix(Audience.Recommendation.noteLimit))])
+        let data: Data, response: URLResponse
+        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+        case 200..<300: return try JSONDecoder().decode(RecommendationBody.self, from: data).recommendation
+        case 400:
+            // A note the server won't keep says why; a bad work is the app's own mistake.
+            let reason = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error ?? ""
+            throw reason.hasPrefix("note_") || reason == "bad_note" ? Failure.note(reason) : Failure.failed
+        case 401: throw Failure.signedOut
+        case 429: throw Failure.tooMany
+        case 503: throw Failure.unavailable
+        default: throw Failure.failed
+        }
+    }
+
+    public static func deleteRecommendation(_ id: String, token: String) async throws {
+        _ = try await call("v1/me/recommendations/\(id)", method: "DELETE", token: token)
+    }
+
+    /// Someone else's note that shouldn't be there; enough reports hide it.
+    public static func reportRecommendation(_ id: String, reason: String? = nil, token: String) async throws {
+        _ = try await call("v1/recommendations/\(id)/report", json: try JSONEncoder().encode(reason.map { ["reason": $0] } ?? [:]), token: token)
+    }
+
     // Yingxia Pro on TestFlight (yingxia-accounts src/tfapp.ts).
     private struct TestFlightError: Decodable { let error: String; let left: Int?; let changeFrom: Double? }
     private struct TestFlightSent: Decodable { let testflight: ProTestFlight }
@@ -503,31 +611,49 @@ extension Data {
     }
 }
 
-/// The session token, in the keychain (this device only). QA runs with `-qaIsolatedData` keep their own.
+/// The session token, in the keychain (this device only). QA runs with `-qaIsolatedData` keep their own. A pending
+/// Telegram sign-in is kept beside it (#5918): its code can be exchanged for a session, so it gets the session's
+/// storage, not UserDefaults'.
 public enum AccountKeychain {
     static var service: String {
         "com.jo32.yingxia.account" + (UserDefaults.standard.bool(forKey: "qaIsolatedData") ? ".qa" : "")
     }
 
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "session"]
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
 
-    public static func token() -> String? {
-        var query = query
+    private static func data(_ account: String) -> Data? {
+        var query = query(account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard Keychain.copyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        guard Keychain.copyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
+        return item as? Data
+    }
+
+    private static func save(_ data: Data?, account: String) {
+        Keychain.delete(query(account) as CFDictionary)
+        guard let data else { return }
+        var item = query(account)
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        Keychain.add(item as CFDictionary, nil)
+    }
+
+    public static func token() -> String? {
+        data("session").flatMap { String(data: $0, encoding: .utf8) }
     }
 
     public static func save(_ token: String?) {
-        Keychain.delete(query as CFDictionary)
-        guard let token else { return }
-        var item = query
-        item[kSecValueData as String] = Data(token.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        Keychain.add(item as CFDictionary, nil)
+        save(token.map { Data($0.utf8) }, account: "session")
+    }
+
+    public static func telegramLogin() -> AccountService.TelegramLogin? {
+        data("telegram-login").flatMap { try? JSONDecoder().decode(AccountService.TelegramLogin.self, from: $0) }
+    }
+
+    public static func saveTelegramLogin(_ login: AccountService.TelegramLogin?) {
+        save(login.flatMap { try? JSONEncoder().encode($0) }, account: "telegram-login")
     }
 }

@@ -91,7 +91,26 @@ extension View {
     /// A row of player buttons in one glass capsule, as a toolbar groups its items. A glass circle for each button
     /// read as a string of loose bubbles.
     func chromeGroup(inset: CGFloat = 0) -> some View {
-        padding(inset).playerSurface(.regular, in: Capsule()).environment(\.chromeGrouped, true)
+        padding(inset).modifier(ChromeGroupSurface()).environment(\.chromeGrouped, true)
+    }
+}
+
+/// The group's capsule. On iPhone and iPad the glass is drawn behind the buttons rather than around them: a menu
+/// opened from a button inside the glass grew out of the whole capsule and shrank back into it, which showed for a
+/// moment as a long white bar over the picture with the buttons gone (#4883, #5829). Behind them, each menu opens
+/// from and closes into its own button. Classic controls keep their shadow on the symbols themselves.
+private struct ChromeGroupSurface: ViewModifier {
+    @Environment(\.classicPlayerControls) private var classic
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if classic {
+            content.playerSurface(.regular, in: Capsule())
+        } else {
+            content.background { Capsule().fill(.clear).playerSurface(.regular, in: Capsule()) }
+        }
+        #else
+        content.playerSurface(.regular, in: Capsule())
+        #endif
     }
 }
 #endif
@@ -1199,6 +1218,8 @@ struct Chip: View {
 struct RecentSearches: View {
     let history: [String]
     let clear: () -> Void
+    /// Forgetting one of them from its long-press menu, when the place has an answer for it (#5526).
+    var remove: ((String) -> Void)? = nil
     let pick: (String) -> Void
     var body: some View {
         if !history.isEmpty {
@@ -1212,7 +1233,7 @@ struct RecentSearches: View {
                 ChipRow {
                     GlassGroup(spacing: 8) {
                         HStack(spacing: 8) {
-                            ForEach(history.prefix(8), id: \.self) { item in Chip(title: item) { pick(item) } }
+                            ForEach(history.prefix(8), id: \.self) { item in chip(item) }
                         }
                     }.padding(.vertical, 4)
                 }
@@ -1221,6 +1242,56 @@ struct RecentSearches: View {
             .padding(.bottom, 8)
         }
     }
+
+    /// One past search: a tap runs it again; a long press offers to forget just that one.
+    @ViewBuilder private func chip(_ item: String) -> some View {
+        if let remove {
+            Chip(title: item) { pick(item) }
+                .contextMenu {
+                    Button(role: .destructive) { remove(item) } label: { Label(L10n.text("Delete"), menuIcon: "trash") }
+                }
+        } else {
+            Chip(title: item) { pick(item) }
+        }
+    }
+}
+
+/// The height of the tallest poster title in each row of a grid, by the row's top edge in the grid's own space.
+struct PosterTitleRows: PreferenceKey {
+    static let space = "posterTitleRows"
+    static let defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { max($0, $1) }
+    }
+}
+
+private struct PosterTitleRowsEnvironmentKey: EnvironmentKey {
+    static let defaultValue: [Int: CGFloat]? = nil
+}
+
+extension EnvironmentValues {
+    /// Nil outside a grid that levels its poster titles.
+    var posterTitleRows: [Int: CGFloat]? {
+        get { self[PosterTitleRowsEnvironmentKey.self] }
+        set { self[PosterTitleRowsEnvironmentKey.self] = newValue }
+    }
+}
+
+private struct LevelsPosterTitles: ViewModifier {
+    @State private var rows: [Int: CGFloat] = [:]
+    func body(content: Content) -> some View {
+        content
+            .coordinateSpace(name: PosterTitleRows.space)
+            .onPreferenceChange(PosterTitleRows.self) { new in if new != rows { rows = new } }
+            .environment(\.posterTitleRows, rows)
+    }
+}
+
+extension View {
+    /// On a grid of `PosterCard`s: the cards of one row give their titles the same height, the tallest title's, so a
+    /// title that wraps to two lines doesn't leave its neighbours' captions a line higher. A row whose titles all fit
+    /// one line stays one line tall.
+    func levelsPosterTitles() -> some View { modifier(LevelsPosterTitles()) }
 }
 
 /// Two-line card title that always takes two lines of height (so cards in a grid row match)
@@ -1359,11 +1430,22 @@ private actor PosterLoader {
     private nonisolated(unsafe) let cache = NSCache<NSString, PosterBitmap>()
     private var pending: [String: Task<PosterBitmap, Error>] = [:]
     private var revision = MediaCache.shared.revision
-    init() { cache.countLimit = 96; cache.totalCostLimit = 48 * 1024 * 1024 }
+    init() {
+        cache.countLimit = 96; cache.totalCostLimit = 48 * 1024 * 1024
+        #if DEBUG
+        // `-qaPosterCacheLimit <n>`: a small memory cache, so covers leave it while their cards are still on screen (#6213).
+        let limit = UserDefaults.standard.integer(forKey: "qaPosterCacheLimit")
+        if limit > 0 { cache.countLimit = limit }
+        #endif
+    }
 
     /// The longest side posters are decoded at. A view drawn larger asks for more (`PosterImage.pixels`): music's
     /// Now Playing cover is 1000 pixels and more on a phone, and soft at 720 (#3184).
     static let standardPixels = 720
+
+    /// The User-Agent poster fetches send: some image hosts' firewalls answer 403 to the app's short desktop one
+    /// (`HTTPClient.userAgent`), and their covers stayed black placeholders.
+    static let mobileUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     /// A cover already decoded in memory, read at once: a view made again for a cover it showed before draws it in its
     /// first frame, instead of the placeholder until `load` answers.
@@ -1413,10 +1495,22 @@ private actor PosterLoader {
             else if inline { data = try await HTTPClient().get(resource.url).0 }
             // Saved songs keep their covers, for listening with no connection.
             else if let saved = try? Data(contentsOf: MusicDownloadLibrary.artworkFile(for: resource.url)) { data = saved }
+            // A cover from the listener's own server (signed in here, never in the address) or from a local file.
+            else if MusicOwnArtwork.handles(resource.url) {
+                guard let own = await MusicOwnArtwork.data(for: resource.url, side: Int(pixels)) else { throw URLError(.fileDoesNotExist) }
+                data = own
+            }
+            // A JavaScript source's own proxy address (`getProxy()`): its script fetches the picture, and decrypts an
+            // encrypted site's, only now that it is shown; cached on disk like any other cover after (SpiderProxy).
+            else if let answered = try await SpiderProxy.data(for: resource.url) { data = answered }
             else {
                 // An Emby, Jellyfin or Plex poster gets its server's token here, as a header: never in the address.
                 let token = await MediaServerArtwork.headers(for: resource.url)
-                let headers = resource.headers.merging(token) { own, _ in own }
+                var headers = resource.headers.merging(token) { own, _ in own }
+                // A mobile Safari one (`mobileUserAgent`), unless the resource names its own.
+                if !headers.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
+                    headers["User-Agent"] = Self.mobileUserAgent
+                }
                 // TMDB and Douban covers through Yingxia's Worker (MetadataProxy), from their own host when it fails.
                 let routed = MetadataProxy.route(resource.url)
                 if routed != resource.url, let proxied = try? await HTTPClient().get(routed, headers: headers).0 { data = proxied }
@@ -1470,18 +1564,35 @@ struct PosterImage: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #endif
     private var resource: PosterResource? { url.map { PosterResource(url: $0, headers: headers) } }
+    /// The cover the loader held when the task ran, kept here without drawing the view again. The loader's memory
+    /// cache lets covers go (96 at most, and all of them when memory runs low or the app leaves the screen); a card
+    /// that only read its cover there showed the placeholder from its next redraw on, since its task doesn't run
+    /// again: Recent Plays and Discover rails lost covers after a detail page and back (#6213, #6233).
+    @State private var kept = Kept()
     /// The loaded image or, until it arrives, the one the loader already holds for this address (#857).
-    private var shown: PosterBitmap? { bitmap ?? resource.flatMap { PosterLoader.shared.cached($0, pixels: pixels, shape: shape) } }
+    private var shown: PosterBitmap? {
+        bitmap ?? kept.bitmap(for: request) ?? resource.flatMap { PosterLoader.shared.cached($0, pixels: pixels, shape: shape) }
+    }
     private struct Request: Hashable { let resource: PosterResource?, pixels: Int, shape: CGFloat? }
+    private var request: Request { Request(resource: resource, pixels: pixels, shape: shape) }
+    /// A reference the view holds on to; writing it redraws nothing.
+    private final class Kept {
+        private var request: Request?
+        private var bitmap: PosterBitmap?
+        func keep(_ bitmap: PosterBitmap, for request: Request) { self.request = request; self.bitmap = bitmap }
+        func bitmap(for request: Request) -> PosterBitmap? { self.request == request ? bitmap : nil }
+    }
     var body: some View {
         artwork(shown)
         .contentShape(.rect)
-        .task(id: Request(resource: resource, pixels: pixels, shape: shape)) {
+        .task(id: request) {
             // Only real changes: each write here evaluates the cover again, and a rail's cards all appear at once.
             if bitmap != nil { bitmap = nil }
             guard let resource else { return }
-            // The loader already holds it, and `shown` drew it in the first frame: nothing to load or to set.
+            // The loader already holds it, and `shown` drew it in the first frame: nothing to load or to set, only a
+            // reference to keep, as the loader may let it go.
             if let cached = PosterLoader.shared.cached(resource, pixels: pixels, shape: shape) {
+                kept.keep(cached, for: request)
                 if let aspect, aspect.wrappedValue != cached.aspect { aspect.wrappedValue = cached.aspect }
                 return
             }
@@ -1614,14 +1725,17 @@ struct PosterCard: View {
         self.badges = badges; self.shape = shape; self.measured = measured
     }
     init(video: Video, shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
-        name = video.name; poster = video.poster; headers = video.posterHeaders; remarks = video.remarks
+        name = video.displayName; poster = video.poster; headers = video.posterHeaders; remarks = video.displayRemarks
         self.shape = shape; self.measured = measured
     }
     init(recommendation: Recommendation, shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
-        name = recommendation.name; poster = recommendation.poster?.url
-        headers = recommendation.poster?.headers ?? [:]; remarks = recommendation.remarks
+        name = ContentText.display(recommendation.name); poster = recommendation.poster?.url
+        headers = recommendation.poster?.headers ?? [:]; remarks = ContentText.display(recommendation.remarks)
         self.shape = shape; self.measured = measured
     }
+    /// The title heights of the grid's rows, when the grid levels them (`levelsPosterTitles`), and this card's row.
+    @Environment(\.posterTitleRows) private var titleRows
+    @State private var titleRow: Int?
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Color.clear.aspectRatio(shape, contentMode: .fit)
@@ -1640,11 +1754,27 @@ struct PosterCard: View {
                 .coverOverlay(alignment: .topLeading) {
                     if !badges.isEmpty { MediaBadgeRow(badges: badges, size: MediaBadgeMetrics.poster, onPicture: true, limit: 2).padding(8) }
                 }
-            // One line, so a title that wrapped would not make its card taller than the rest of the row — but cut in
-            // the middle, not at the tail: the season number usually sits at the end of the title, and a tail cut
-            // hid exactly that (#3244). This changes a deliberate one-line choice, but only where the cut falls.
+            // Up to two lines: a long title wraps instead of being cut on one line (#4233), and a row whose titles all
+            // fit one line takes one line, with nothing held open under it. In a grid that levels its titles, every
+            // card of a row takes the height of the row's tallest title, so what is under the titles stays level. A
+            // title too long for two lines is still cut in the middle, not at the tail: the season number usually sits
+            // at the end of the title (#3244). Leading, because a button centres its label's wrapped lines.
             Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                .lineLimit(1).truncationMode(.middle).cardCaption()
+                .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.leading).cardCaption()
+                .background {
+                    if titleRows != nil {
+                        GeometryReader { proxy in
+                            // No row while the place is not a number: iOS 17 gives one that is not finite before the
+                            // grid is laid out, and `Int` of that stops the app (#5622, #5635).
+                            if let row = Int(exactly: proxy.frame(in: .named(PosterTitleRows.space)).minY.rounded()) {
+                                Color.clear.preference(key: PosterTitleRows.self, value: [row: proxy.size.height])
+                                    .onAppear { titleRow = row }
+                                    .onChange(of: row) { _, row in titleRow = row }
+                            }
+                        }
+                    }
+                }
+                .frame(minHeight: titleRow.flatMap { titleRows?[$0] }, alignment: .top)
         }
     }
     private var measuredAspect: Binding<CGFloat?>? {

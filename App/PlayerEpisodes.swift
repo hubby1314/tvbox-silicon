@@ -61,18 +61,21 @@ struct PlayerEpisodesSheet: View {
     /// The Episodes button's symbol, which the player's wait also shows when another line may be faster.
     static let symbol = "rectangle.stack"
 
-    /// A video of several episodes, or of several lines.
+    /// A video of several episodes, or of several lines. A Cloud Files folder's files count too (#6320): Previous
+    /// and Next already step through them, as they step through a saved show's episodes, but 选集 never offered
+    /// the folder, so a local series could only be walked one file at a time.
     @MainActor static func offered(for channel: Channel, in store: Store) -> Bool {
         if channel.url.scheme == DownloadLibrary.scheme {
             return DownloadLibrary.shared.completedEpisodes(inShowOf: channel.url).count > 1
         }
+        if let folder = store.folder(for: channel) { return folder.files.count > 1 }
         return (store.catalog(for: channel)?.video.episodes.count ?? 0) > 1
     }
 
     /// The episode playing now: the next one may have started by itself while the sheet was open.
     private var playing: Channel {
         store.playing.flatMap {
-            $0.url.scheme == DownloadLibrary.scheme || store.catalog(for: $0) != nil ? $0 : nil
+            $0.url.scheme == DownloadLibrary.scheme || store.folder(for: $0) != nil || store.catalog(for: $0) != nil ? $0 : nil
         } ?? channel
     }
 
@@ -90,6 +93,8 @@ struct PlayerEpisodesSheet: View {
                     } else {
                         Color.clear.onAppear { dismiss() }
                     }
+                } else if let folder = store.folder(for: playing), folder.files.count > 1 {
+                    folderContent(folder)
                 } else if let catalog = store.catalog(for: playing) {
                     content(catalog)
                 } else {
@@ -131,7 +136,7 @@ struct PlayerEpisodesSheet: View {
         let shownPage = pages.isEmpty ? nil : min(page ?? EpisodePages.page(holding: index, in: pages), pages.count - 1)
 
         return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            EpisodePagesColumn {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(current?.title ?? playing.name).font(.headline).lineLimit(1)
                     Text("\(items.count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
@@ -154,11 +159,9 @@ struct PlayerEpisodesSheet: View {
                     .contentMargins(.horizontal, 16, for: .scrollContent).scrollClipDisabled()
                     .padding(.horizontal, -16)
                 }
-                if let shownPage {
-                    EpisodePageTabs(pages: pages, selection: shownPage, reversed: reversesEpisodes) { page = $0 }
-                        .contentMargins(.horizontal, 16, for: .scrollContent).scrollClipDisabled()
-                        .padding(.horizontal, -16)
-                }
+            } tabs: {
+                if let shownPage { pageTabs(pages, shownPage) }
+            } grid: {
                 cachedGrid(shownPage.map { Array(items[pages[$0]]) } ?? items, current: current?.id)
             }
             .padding(16)
@@ -201,6 +204,76 @@ struct PlayerEpisodesSheet: View {
         .scrollTargetLayout()
     }
 
+    /// A Cloud Files folder's files (#6320), as `cachedContent` lists a saved show's episodes: the folder's name,
+    /// 倒序, pages for a long folder, and the file playing marked. Picking one plays it as the folder's page does,
+    /// resuming where it was left.
+    private func folderContent(_ folder: CloudFilesFolder) -> some View {
+        let items = folder.files
+        let current = playing.historyContext?.episodeID
+        let pages = EpisodePages.pages(count: items.count)
+        let index = current.flatMap { current in items.firstIndex { $0.id == current } }
+        let shownPage = pages.isEmpty ? nil : min(page ?? EpisodePages.page(holding: index, in: pages), pages.count - 1)
+
+        return ScrollView {
+            EpisodePagesColumn {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(folder.name).font(.headline).lineLimit(1)
+                    Text("\(items.count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button { reversesEpisodes.toggle() } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(reversesEpisodes ? Brand.accent : Color.secondary)
+                            .frame(minWidth: 32, minHeight: 32).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.text("Reverse Order"))
+                    .accessibilityLabel(L10n.text("Reverse Order"))
+                    .accessibilityAddTraits(reversesEpisodes ? .isSelected : [])
+                }
+            } tabs: {
+                if let shownPage { pageTabs(pages, shownPage) }
+            } grid: {
+                folderGrid(shownPage.map { Array(items[pages[$0]]) } ?? items, in: folder, current: current)
+            }
+            .padding(16)
+        }
+        .modifier(OpensAtEpisode(current))
+        .id("folder|\(shownPage ?? -1)")
+    }
+
+    private func folderGrid(_ items: [CloudFile], in folder: CloudFilesFolder, current: String?) -> some View {
+        let titles = Dictionary(items.map { ($0.id, EpisodeLabels.displayLabel(EpisodeRow.title($0.name))) },
+                                uniquingKeysWith: { first, _ in first })
+        // Sized as the cached sheet's tiles are (`cachedGrid`).
+        let short = (titles.values.map(\.count).max() ?? 0) <= 6
+        let rows = !short && items.contains { Self.overflowsCard(titles[$0.id] ?? $0.name, withDetail: false) }
+        let wide = short && titles.values.contains { $0.unicodeScalars.contains { $0.value >= 0x2E80 } }
+        let minimum = wide ? Self.wideShortTile : short ? Self.shortTile : Self.longTile
+        let shown = reversesEpisodes ? items.reversed() : items
+        let columns = rows ? [GridItem(.flexible(), alignment: .top)]
+            : [GridItem(.adaptive(minimum: minimum), spacing: 8, alignment: .top)]
+        return LazyVGrid(columns: columns, spacing: 8) {
+            ForEach(shown) { file in
+                let title = titles[file.id] ?? file.name
+                let isCurrent = file.id == current
+                Button {
+                    guard !isCurrent else { dismiss(); return }
+                    picked = true
+                    store.playFile(file, in: folder)
+                } label: {
+                    EpisodeCell(title: title, detail: nil, current: isCurrent, loading: false, compact: short, whole: rows)
+                }
+                .buttonStyle(.plain)
+                .id(file.id)
+                .accessibilityLabel(file.name)
+                .accessibilityAddTraits(isCurrent ? .isSelected : [])
+                .accessibilityIdentifier("player.episodes.folder.\(file.id)")
+            }
+        }
+        .scrollTargetLayout()
+    }
+
     private func content(_ catalog: PlaybackCatalog) -> some View {
         let episodes = catalog.video.episodes
         var seen = Set<String>()
@@ -218,7 +291,7 @@ struct PlayerEpisodesSheet: View {
         // then drew every tile at a row's width, shrinking, over the others.
         let tiles = !tmdb.episodeTiles(items).isEmpty || (tmdbPending(catalog) && items.count <= 60)
         return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            EpisodePagesColumn {
                 header(catalog, count: items.count)
                 if flags.count > 1 {
                     SourceStrip(items: flags.map { .init(id: $0, name: $0.isEmpty ? L10n.text("Play") : $0) }, selection: flag) {
@@ -227,11 +300,9 @@ struct PlayerEpisodesSheet: View {
                     .contentMargins(.horizontal, 16, for: .scrollContent).scrollClipDisabled()
                     .padding(.horizontal, -16)
                 }
-                if let shownPage {
-                    EpisodePageTabs(pages: pages, selection: shownPage, reversed: reversesEpisodes) { page = $0 }
-                        .contentMargins(.horizontal, 16, for: .scrollContent).scrollClipDisabled()
-                        .padding(.horizontal, -16)
-                }
+            } tabs: {
+                if let shownPage { pageTabs(pages, shownPage) }
+            } grid: {
                 if let error = store.episodeError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -246,6 +317,14 @@ struct PlayerEpisodesSheet: View {
         // show) or another line opens at it again.
         .modifier(OpensAtEpisode(current?.id))
         .id("\(flag)|\(tiles)|\(shownPage ?? -1)")
+    }
+
+    /// The pages of a long series as a row of tabs, which `EpisodePagesColumn` keeps at the top of the sheet (#5013).
+    private func pageTabs(_ pages: [Range<Int>], _ shownPage: Int) -> some View {
+        EpisodePageTabs(pages: pages, selection: shownPage, reversed: reversesEpisodes) { page = $0 }
+            .contentMargins(.horizontal, 16, for: .scrollContent).scrollClipDisabled()
+            .padding(.horizontal, -16)
+            .padding(.vertical, 6)
     }
 
     /// The title and how many episodes the line has, with 倒序 beside them as on the video's page.
@@ -344,6 +423,66 @@ struct PlayerEpisodesSheet: View {
                                         source: TMDBMatch.SourceRef(key: site.key, name: site.name))
         guard !TMDBMatch.labeledNotOnTMDB(request) else { tmdb.skip(); return }
         await tmdb.run(key: key, request: request)
+    }
+}
+
+/// The sheet's column: the title and the lines, which scroll away, then the row of page tabs, which stays at the top of
+/// the sheet while the grid's tiles scroll under it (#5013): two hundred episodes down, the row a viewer changes pages
+/// with was a screenful above them.
+///
+/// The row has a backing only while it is pinned, so tiles don't show through the tabs; at rest it is a row of the
+/// sheet like the ones above it, not a band across it. Pinned is told from where the rows are in the scroll view: at
+/// rest the tabs sit one `spacing` under `above`, pinned they are further from it. A lazy stack drops `above` once it is
+/// well off screen, which leaves its last place, off the top: still pinned. The places are kept out of the view's
+/// state, so scrolling redraws nothing until the answer changes.
+private struct EpisodePagesColumn<Above: View, Tabs: View, Grid: View>: View {
+    @ViewBuilder let above: Above
+    @ViewBuilder let tabs: Tabs
+    @ViewBuilder let grid: Grid
+    @State private var pin = EpisodePagesPin()
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: EpisodePagesPin.spacing, pinnedViews: [.sectionHeaders]) {
+            VStack(alignment: .leading, spacing: EpisodePagesPin.spacing) { above }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).maxY } action: { pin.above = $0 }
+            Section {
+                grid
+            } header: {
+                tabs
+                    .background { EpisodePagesBacking(pin: pin) }
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .scrollView).minY } action: { pin.tabs = $0 }
+            }
+        }
+    }
+}
+
+/// Where `EpisodePagesColumn`'s rows are in the scroll view, and so whether the tabs are pinned.
+@Observable private final class EpisodePagesPin {
+    static let spacing: CGFloat = 14
+    @ObservationIgnored var above = -CGFloat.infinity { didSet { update() } }
+    @ObservationIgnored var tabs: CGFloat = 0 { didSet { update() } }
+    private(set) var pinned = false
+    private func update() {
+        let now = tabs > above + Self.spacing + 1
+        if now != pinned { pinned = now }
+    }
+}
+
+/// Blurs the tiles passing under the pinned tabs and lets them fade in below the row, as the sheet's title bar does
+/// above it, instead of ending at a hard line. As wide as the sheet (the column's padding is taken back), and a little
+/// taller than the row, for the fade.
+private struct EpisodePagesBacking: View {
+    let pin: EpisodePagesPin
+    var body: some View {
+        Rectangle().fill(.regularMaterial)
+            .mask {
+                LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.78), .init(color: .clear, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+            .padding(.bottom, -10).padding(.horizontal, -16)
+            .opacity(pin.pinned ? 1 : 0)
+            .animation(.easeOut(duration: 0.15), value: pin.pinned)
+            .allowsHitTesting(false)
     }
 }
 

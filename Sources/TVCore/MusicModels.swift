@@ -6,6 +6,10 @@ public enum MusicPlatform: String, Codable, Sendable, CaseIterable, Hashable {
     case qq, netease, migu, kuwo
     /// Songs, albums and playlists from the music extensions the listener imported (MusicExtensions.swift).
     case ext
+    /// Songs from the TVBox sources the listener marked music (MusicSpiders.swift).
+    case spider
+    /// The listener's own music: songs on their Subsonic-API servers, and files in their folders (MusicOwnLibraries.swift).
+    case server, local
     public var name: String {
         switch self {
         case .qq: L10n.text("QQ Music")
@@ -13,6 +17,9 @@ public enum MusicPlatform: String, Codable, Sendable, CaseIterable, Hashable {
         case .migu: L10n.text("Migu Music")
         case .kuwo: L10n.text("Kuwo Music")
         case .ext: L10n.text("Music Extensions")
+        case .spider: L10n.text("Spider Sources")
+        case .server: L10n.text("Music Server")
+        case .local: L10n.text("Local Music")
         }
     }
 }
@@ -80,6 +87,10 @@ public struct MusicTrack: Identifiable, Hashable, Codable, Sendable {
     }
 
     public var artistLine: String { artists.joined(separator: " / ") }
+    /// As shown, in the app's script (`ContentText`); catalogs list Chinese titles in Simplified.
+    public var displayTitle: String { ContentText.display(title) }
+    public var displayArtistLine: String { ContentText.display(artistLine) }
+    public var displayAlbum: String? { album.map { ContentText.display($0) } }
 
     /// Whether every word typed is in the title, an artist or the album, ignoring case and width: what searching
     /// Liked Songs keeps (#1854).
@@ -178,12 +189,15 @@ public struct MusicProviderID: RawRepresentable, Codable, Sendable, Hashable {
     public static let `extension` = MusicProviderID(rawValue: "extension")
     /// The LX Music sources the listener imported (MusicLXSources.swift).
     public static let lx = MusicProviderID(rawValue: "lx")
+    /// The TVBox sources the listener marked music (MusicSpiders.swift).
+    public static let spider = MusicProviderID(rawValue: "spider")
 
     public var name: String {
         switch self {
         case .extension: L10n.text("Extension")
         case .lx: L10n.text("LX Music Sources")
-        default: CloudMusic.current?.channel(self)?.name ?? rawValue
+        case .spider: L10n.text("Spider Sources")
+        default: ownName ?? CloudMusic.current?.channel(self)?.name ?? rawValue
         }
     }
 }
@@ -198,7 +212,11 @@ public struct MusicCandidate: Identifiable, Hashable, Codable, Sendable {
     }
     public var id: String { provider.rawValue + "|" + platform.rawValue + "|" + songID }
     /// The channel and the catalog: "Channel · QQ Music".
-    public var name: String { provider.name + " · " + platform.name }
+    public var name: String {
+        // A music source's song is named by the source ("Mingming"), not "Spider Sources · Spider Sources".
+        if platform == .spider, let source = MusicSpiders.shared.name(ofSong: songID) { return source }
+        return platform.isOwn ? provider.name : provider.name + " · " + platform.name
+    }
 }
 
 /// A temporary address from a provider. Its URL and headers stay in resolution and playback: they
@@ -294,6 +312,27 @@ public struct MusicPlaybackSelection: Sendable {
         self.degraded = degraded
         self.attempts = attempts
         self.untried = untried
+    }
+}
+
+extension MusicPlaybackSelection {
+    /// What the relay names a copy of this song's stream fetched ahead (`StreamPrecache`), so AVPlayer reads it as the
+    /// format it is: a song's address often names none (an API's `?id=`), and the relay would call it a video. Nil for a
+    /// stream not fetched ahead: not on the web, a playlist, or a format whose container isn't known.
+    public var precacheExtension: String? { Self.precacheExtension(url: stream.url, codec: probe.format.codec) }
+
+    static func precacheExtension(url: URL, codec: MusicCodec) -> String? {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        // The format read from the file decides; the address's extension only tells which container AAC or ALAC is in.
+        let named = url.pathExtension.lowercased()
+        switch codec {
+        case .mp3: return "mp3"
+        case .flac: return "flac"
+        case .wav: return "wav"
+        case .aac: return ["m4a", "mp4", "aac"].contains(named) ? named : nil
+        case .alac: return ["m4a", "mp4"].contains(named) ? named : nil
+        case .vorbis, .opus, .unknown: return nil
+        }
     }
 }
 

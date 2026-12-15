@@ -364,7 +364,7 @@ struct BilibiliActionBar: View {
             HStack(spacing: actionSpacing) {
                 action("hand.thumbsup", on: state?.liked == true, count: state?.likes, title: L10n.text("Like")) { await model.like() }
                     .contextMenu {
-                        Button { Task { await model.triple() } } label: { Label(L10n.text("Like, Coin and Favorite"), systemImage: "sparkles") }
+                        Button { Task { await model.triple() } } label: { Label(L10n.text("Like, Coin and Favorite"), menuIcon: "sparkles") }
                     }
                     .accessibilityIdentifier("bilibili.like")
                 action("bitcoinsign.circle", on: (state?.coined ?? 0) > 0, count: state?.coins, title: L10n.text("Coin")) {
@@ -655,7 +655,7 @@ struct BilibiliCommentsView: View {
                         macThread(comment)
                             .onAppear { if comment.id == comments.last?.id { Task { await load() } } }
                     }
-                    if loading { ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(24) }
+                    if loading { ProgressView().appControlSize(.small).frame(maxWidth: .infinity).padding(24) }
                     if let error {
                         VStack(spacing: 12) {
                             Text(error).font(.subheadline).opacity(0.6).multilineTextAlignment(.center)
@@ -904,7 +904,7 @@ struct BilibiliVideoTile: View {
             cover(corner: 12)
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
             VStack(alignment: .leading, spacing: 3) {
-                Text(video.name).font(.system(size: DiscoverLayout.caption, weight: .medium)).foregroundStyle(.primary)
+                Text(video.displayName).font(.system(size: DiscoverLayout.caption, weight: .medium)).foregroundStyle(.primary)
                     .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                 Text(video.remarks.isEmpty ? " " : video.remarks).font(.system(size: DiscoverLayout.secondary, design: .rounded))
                     .foregroundStyle(.primary.opacity(0.56)).lineLimit(1)
@@ -944,7 +944,7 @@ struct BilibiliVideoTile: View {
                 }
             // Moves down with the cover's lift, as Discover's captions do.
             VStack(alignment: .leading, spacing: 8) {
-                Text(video.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Text(video.displayName).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                 if !video.remarks.isEmpty {
                     Text(video.remarks).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -976,10 +976,10 @@ struct SourceCreditsRow: View {
                                 RouteLink {
                                     SiteView(site: client.site, origin: client.origin, jarURL: client.jarURL,
                                              folder: Video(id: category, name: person.name, category: "folder"))
-                                } label: { Label(person.name, systemImage: "person.crop.circle").lineLimit(1) }
+                                } label: { Label(ContentText.display(person.name), systemImage: "person.crop.circle").lineLimit(1) }
                                 .controlButton()
                             } else {
-                                Text(person.name).font(.subheadline).lineLimit(1)
+                                Text(ContentText.display(person.name)).font(.subheadline).lineLimit(1)
                             }
                         }
                     }
@@ -1070,7 +1070,7 @@ struct BilibiliShelves: View {
                     WatchNowTVRail(title: item.title, seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.landscapeHeight) { open(item.id) }) {
                         ForEach(item.videos) { video in
                             RouteLink { CatalogDestination(video: video, client: client) } label: {
-                                WatchNowTVCover(title: video.name, detail: video.remarks, poster: video.poster, headers: video.posterHeaders, landscape: true)
+                                WatchNowTVCover(title: video.displayName, detail: video.displayRemarks, poster: video.poster, headers: video.posterHeaders, landscape: true)
                             }
                             .cardButton()
                         }
@@ -1131,6 +1131,9 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
     @State private var showsMore = false
     @State private var sharing = false
     @State private var expanded = false
+    @State private var fullHeight: CGFloat = 0
+    @State private var moreWidth: CGFloat = 0
+    @ScaledMetric(relativeTo: .subheadline) private var lineHeight: CGFloat = 20
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -1167,6 +1170,12 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
             }
         } message: {
             Text(L10n.text("Coins also like the video."))
+        }
+        // Leaving the video page takes the comments with it, without animation (#5549).
+        .onDisappear {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { showsComments = false }
         }
         // Over the page at half height, so the video keeps playing in view above them; up to full height to read on.
         .sheet(isPresented: $showsComments) {
@@ -1227,7 +1236,7 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
                 WatchPlateLabel(symbol: "hand.thumbsup", caption: caption(state?.likes, L10n.text("Like")), on: state?.liked == true, tint: BilibiliMark.pink)
             }
             .contextMenu {
-                Button { Task { await actions.triple() } } label: { Label(L10n.text("Like, Coin and Favorite"), systemImage: "sparkles") }
+                Button { Task { await actions.triple() } } label: { Label(L10n.text("Like, Coin and Favorite"), menuIcon: "sparkles") }
             }
             .accessibilityLabel(L10n.text("Like")).accessibilityIdentifier("bilibili.like")
             .frame(maxWidth: .infinity)
@@ -1266,23 +1275,58 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         .padding(.horizontal, -6)
     }
 
-    /// Three lines of the description; a tap shows the rest.
+    /// Three lines of the description; a tap shows the rest. "More" sits at the end of the third line, over the faded
+    /// last words, and "Show Less" follows the last line, as in YouTube's own description: both only when the text
+    /// is longer than three lines.
     @ViewBuilder private var description: some View {
         let text = summary
         if !text.isEmpty {
+            let clipped = fullHeight > lineHeight * 3 + 2
             Button { withAnimation(.smooth(duration: 0.3)) { expanded.toggle() } } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
-                        .lineLimit(expanded ? nil : 3).fixedSize(horizontal: false, vertical: true)
-                    if text.count > 60 {
-                        Text(L10n.text(expanded ? "Show Less" : "More")).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Group {
+                    if expanded && clipped {
+                        Text(text).font(.subheadline).foregroundStyle(.secondary)
+                            + Text("  " + L10n.text("Show Less")).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    } else {
+                        Text(text).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
+                .multilineTextAlignment(.leading)
+                .lineLimit(expanded ? nil : 3).fixedSize(horizontal: false, vertical: true)
+                .mask { descriptionFade(on: clipped && !expanded) }
+                .overlay(alignment: .bottomTrailing) {
+                    if clipped && !expanded {
+                        Text("\u{2026} " + L10n.text("More")).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                            .background(GeometryReader { Color.clear.preference(key: DescriptionMoreWidth.self, value: $0.size.width) })
+                    }
+                }
+                .onPreferenceChange(DescriptionMoreWidth.self) { moreWidth = $0 }
+                // The height the whole text would take, to know whether three lines cut it.
+                .background(Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true).hidden()
+                    .background(GeometryReader { Color.clear.preference(key: DescriptionFullHeight.self, value: $0.size.height) }))
+                .onPreferenceChange(DescriptionFullHeight.self) { fullHeight = $0 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("bilibili.description")
+        }
+    }
+
+    /// Everything shows, except the last words of the third line, which fade out before the "More" at its end.
+    @ViewBuilder private func descriptionFade(on: Bool) -> some View {
+        if on {
+            VStack(spacing: 0) {
+                Rectangle()
+                HStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 20)
+                    Color.clear.frame(width: moreWidth)
+                }
+                .frame(height: lineHeight)
+            }
+        } else {
+            Rectangle()
         }
     }
 
@@ -1469,7 +1513,7 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
                 MacPlate(symbol: "hand.thumbsup", caption: caption(state?.likes, L10n.text("Like")), on: state?.liked == true,
                          tint: BilibiliMark.pink, id: "bilibili.like") { Task { await actions.like() } }
                     .contextMenu {
-                        Button { Task { await actions.triple() } } label: { Label(L10n.text("Like, Coin and Favorite"), systemImage: "sparkles") }
+                        Button { Task { await actions.triple() } } label: { Label(L10n.text("Like, Coin and Favorite"), menuIcon: "sparkles") }
                     }
                 MacPlateMenu(symbol: "bitcoinsign.circle", caption: caption(state?.coins, L10n.text("Coin")), on: (state?.coined ?? 0) > 0,
                              tint: BilibiliMark.pink, title: L10n.text("Coin"), id: "bilibili.coin") {
@@ -2224,3 +2268,13 @@ struct BilibiliTVPlateStyle: ButtonStyle {
 }
 
 #endif
+
+private struct DescriptionFullHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct DescriptionMoreWidth: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}

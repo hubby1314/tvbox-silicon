@@ -42,6 +42,8 @@ import TVCore
         SubtitleTranslationSetup.install()
         // Sign-ins an older build saved in plain text go into the Keychain now, not only when next used (#3782).
         Task.detached(priority: .utility) { SecretMigration.run() }
+        // The badge pack in Settings, fetched and saved for the player (BadgePacks).
+        BadgePacks.refreshAtLaunch()
     }
     var body: some Scene {
         WindowGroup {
@@ -113,15 +115,30 @@ import TVCore
                 #if os(macOS)
                 // The Dock icon picked in Settings › App Icon; the bundle's own shows until here.
                 .task { AppIcons.shared.apply() }
+                // Floating Lyrics (#5169): a window over other apps while a song plays, once switched on.
+                .task { MusicFloatingLyricsWindow.shared.start(store) }
+                #if DEBUG
+                // `-qaAppearance dark|light` draws the app in that appearance whatever the Mac's is, for screenshots.
+                .task {
+                    if let look = UserDefaults.standard.string(forKey: "qaAppearance") {
+                        NSApp.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua)
+                    }
+                }
+                #endif
+                #elseif os(iOS)
+                // Floating Lyrics (#5169): Picture in Picture while a song plays in the background, once switched on.
+                .task { MusicPictureLyrics.shared.start(store) }
                 #endif
                 #if os(iOS)
                 // Both links carry the app's one scheme, and only the action's host tells them apart.
                 .onOpenURL { url in
                     if WidgetBridge.handle(url, store: store) { return }
+                    if MusicImportLink.handle(url, store: store) { return }
                     // A video or song from the share sheet or Open In plays (#2755); a .json, .m3u, .txt, .py or .js file
                     // adds a subscription (the document types in project.yml).
                     if Store.playsOpenedFile(url) { store.playLocalFile(url) }
-                    else if let file = OpenedSubscriptionFile(url) { subscriptionRequest = .file(file) }
+                    // Copied away from the main thread: see `OpenedSubscriptionFile.open`.
+                    else if url.isFileURL { Task { if let file = await OpenedSubscriptionFile.open(url) { subscriptionRequest = .file(file) } } }
                     else if let link = DouyinHandoff.Link(url) { douyinHandoff = link }
                     else if let link = SubscriptionImportLink(url) { subscriptionRequest = .link(link) }
                     else if let link = LivePluginSourceLink(url), store.extrasUnlocked { pluginSourceLink = link }
@@ -132,9 +149,11 @@ import TVCore
                 #elseif os(macOS)
                 .onOpenURL { url in
                     if WidgetBridge.handle(url, store: store) { return }
+                    if MusicImportLink.handle(url, store: store) { return }
                     // A file opened with Yingxia from Finder (the document types in project.yml): a video or song plays (#2755).
                     if Store.playsOpenedFile(url) { store.playLocalFile(url) }
-                    else if let file = OpenedSubscriptionFile(url) { subscriptionRequest = .file(file) }
+                    // Copied away from the main thread: see `OpenedSubscriptionFile.open`.
+                    else if url.isFileURL { Task { if let file = await OpenedSubscriptionFile.open(url) { subscriptionRequest = .file(file) } } }
                     else if let link = SubscriptionImportLink(url) { subscriptionRequest = .link(link) }
                     else if let link = LivePluginSourceLink(url), store.extrasUnlocked { pluginSourceLink = link }
                 }
@@ -148,6 +167,10 @@ import TVCore
                 // A day of use earns a point while signed in (Settings › Account).
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active { Task { await AccountStore.shared.markActiveDay() } }
+                }
+                // A Telegram sign-in the bot confirmed while the app was away is claimed on return (#5918).
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    if phase == .active { AccountStore.shared.resumeTelegram() }
                 }
                 // A followed series may have aired new episodes since the last look (#1186).
                 .onChange(of: scenePhase, initial: true) { _, phase in
@@ -223,6 +246,11 @@ import TVCore
                 }
                 .keyboardShortcut("o")
             }
+            // Window › Floating Lyrics (#5169), beside the Mini Player; also in Music Settings and the song's menu.
+            CommandGroup(before: .windowList) {
+                MusicFloatingLyricsMenuItems()
+                Divider()
+            }
         }
         #endif
         #if os(macOS)
@@ -285,9 +313,9 @@ enum SubscriptionImportRequest: Identifiable {
     }
 }
 
-/// A file handed to the app by the share sheet, Open In or Finder (#983). It is copied at once: the permission to
-/// read it may not outlast this call, and Open In's own copy in Documents/Inbox shouldn't stay behind.
-struct OpenedSubscriptionFile: Identifiable {
+/// A file handed to the app by the share sheet, Open In or Finder (#983). It is copied as soon as it arrives (`open`): the permission to
+/// read it may not last, and Open In's own copy in Documents/Inbox shouldn't stay behind.
+struct OpenedSubscriptionFile: Identifiable, Sendable {
     let id = UUID().uuidString
     let name: String
     /// The copy in the temporary folder, under the file's own name, which the subscription is named after.
@@ -312,6 +340,14 @@ struct OpenedSubscriptionFile: Identifiable {
             copy = nil; failure = L10n.text("Import failed: %@", error.localizedDescription)
         }
         if url.pathComponents.suffix(3).first == "Inbox" { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// The file at `url` copied off the main thread, or nil when `url` isn't a file. Reading it can wait a long time (an iCloud
+    /// Drive file is downloaded first, through a file coordinator): on the main thread that wait ended the app by the
+    /// 10 s scene-update watchdog (8BADF00D in `ImportedFiles.read` from `onOpenURL`, report 89b31c5b36f5).
+    static func open(_ url: URL) async -> OpenedSubscriptionFile? {
+        guard url.isFileURL else { return nil }
+        return await Task.detached(priority: .userInitiated) { OpenedSubscriptionFile(url) }.value
     }
 
     /// Removes the temporary copy; an added subscription keeps its own (`ImportedFiles`).

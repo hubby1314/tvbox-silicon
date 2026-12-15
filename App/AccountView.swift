@@ -15,8 +15,11 @@ struct AccountView: View {
     @State private var notice: String?
     @State private var code = ""
     @State private var confirmsDeletion = false
+    @State private var showsAllPullRequests = false
     @State private var appleRequest = AppleSignInRequest()
     @Environment(\.scenePhase) private var scenePhase
+    @StoredSetting(AudienceFaces.key) private var showFaces = true
+    @StoredSetting(AudienceFaces.titlePageKey) private var showOnTitlePages = true
     #if !os(tvOS)
     /// The viewer's own picture (#4038): asked for as the reader asks for its background.
     @State private var choosingPhoto = false
@@ -46,10 +49,15 @@ struct AccountView: View {
                 feedbackSection(account)
                 contributeSection(account)
                 if accounts.proAvailable, account.supporter?.paid == true { supporterSection(account) }
+                if let social = account.social { sharingSection(social) }
                 if accounts.telegramLogin != nil { telegramSection } else { methodsSection(account) }
                 endSection
             } else {
                 if accounts.telegramLogin != nil { telegramSection } else { signedOutSection }
+                SettingsGroup(title: L10n.text("Audience"), footer: L10n.text("Shows the faces of people who watched a title on Discover covers. Turn off to hide them there; a title's own page still lists who watched.") + " " + L10n.text("Turn off Show Who Watched on Title Pages to hide them on a title's own page too.")) {
+                    showFacesRow
+                    titlePageFacesRow
+                }
                 guideSection
                 messages
             }
@@ -130,6 +138,12 @@ struct AccountView: View {
         let id = Profiles.shared.current.id
         guard (try? ProfileAvatar.save(jpeg, profileID: id)) != nil else { return }
         Task { avatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value }
+        // Saved for others too: their audiences show it (yingxia-accounts src/social.ts). The main profile's only,
+        // as the account is the main profile's.
+        guard Profiles.shared.current.isMain else { return }
+        Task {
+            do { try await accounts.uploadAvatar(jpeg) } catch { show(error) }
+        }
     }
     #endif
 
@@ -249,7 +263,7 @@ struct AccountView: View {
         return MemberCard(name: account.displayName, providers: account.identities.map(\.provider),
                           points: account.points?.total ?? account.feedback.points, tier: tier,
                           memberSince: account.identities.map(\.created).min().map { Date(timeIntervalSince1970: $0) },
-                          avatarURL: account.telegramAvatar, customAvatar: customAvatar, avatarActions: avatarActions)
+                          avatarURL: account.social?.avatar ?? account.telegramAvatar, customAvatar: customAvatar, avatarActions: avatarActions)
     }
 
     /// Long-pressing the card's picture sets the viewer's own (#4038); not on Apple TV, which has no photos to pick.
@@ -261,6 +275,9 @@ struct AccountView: View {
                                  remove: avatar == nil ? nil : {
                                      ProfileAvatar.remove(profileID: Profiles.shared.current.id)
                                      avatar = nil
+                                     if Profiles.shared.current.isMain {
+                                         Task { do { try await accounts.removeAvatar() } catch { show(error) } }
+                                     }
                                  })
         #endif
     }
@@ -278,7 +295,14 @@ struct AccountView: View {
         Section {
             memberCard(account)
                 .frame(maxWidth: .infinity)
+                #if os(macOS)
+                // The Mac's grouped form draws its plate behind every row and takes neither `listRowBackground` nor
+                // `listRowInsets`, so the card sat 10 pt inside a plate that showed all around it (#5512). It lies over
+                // the plate instead, edge to edge with the rows below.
+                .padding(-10)
+                #else
                 .padding(.vertical, 8)
+                #endif
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
         }
@@ -381,6 +405,85 @@ struct AccountView: View {
         }
     }
 
+    /// Whether the titles they watch show them in those titles' audiences (Discover's covers, the Audience page), and
+    /// whether their profile lists them (only while sharing: off already hides everything).
+    @ViewBuilder private func sharingSection(_ social: Account.Social) -> some View {
+        let sharing = Binding(get: { social.sharing }, set: { on in setSharing(on) })
+        let history = Binding(get: { social.showsHistory }, set: { on in setHistoryShown(on) })
+        let footer = L10n.text("Titles you play that match TMDB show your name and picture in their audience on Discover. Turning this off also removes what you shared.")
+            + (social.sharing ? "\n\n" + L10n.text("People who open your profile see the titles you watched. With this off they don't, though you still show in each title's audience.") : "")
+        SettingsGroup(title: L10n.text("Audience"), footer: footer + "\n\n" + L10n.text("Shows the faces of people who watched a title on Discover covers. Turn off to hide them there; a title's own page still lists who watched.") + " " + L10n.text("Turn off Show Who Watched on Title Pages to hide them on a title's own page too.")) {
+            showFacesRow
+            titlePageFacesRow
+            #if os(tvOS)
+            TVSettingsToggle(title: L10n.text("Share What I Watch"), isOn: sharing)
+            if social.sharing { TVSettingsToggle(title: L10n.text("Show History on My Profile"), isOn: history) }
+            if social.sharing, let id = social.id { myProfileRow(id) }
+            #else
+            Toggle(isOn: sharing) {
+                Label { Text(L10n.text("Share What I Watch")) } icon: { SettingsIcon(symbol: "person.2.fill", tint: .teal) }
+            }
+            .disabled(accounts.busy)
+            if social.sharing {
+                Toggle(isOn: history) {
+                    Label { Text(L10n.text("Show History on My Profile")) } icon: { SettingsIcon(symbol: "clock.arrow.circlepath", tint: .indigo) }
+                }
+                .disabled(accounts.busy)
+                .accessibilityIdentifier("account.audience.history")
+            }
+            if social.sharing, let id = social.id { myProfileRow(id) }
+            #endif
+        }
+    }
+
+    /// Show Who Watched: the faces on Discover's covers, on this device only (#5976).
+    @ViewBuilder private var showFacesRow: some View {
+        #if os(tvOS)
+        TVSettingsToggle(title: L10n.text("Show Who Watched"), isOn: $showFaces)
+        #else
+        Toggle(isOn: $showFaces) {
+            Label { Text(L10n.text("Show Who Watched")) } icon: { SettingsIcon(symbol: "person.crop.circle.badge.checkmark", tint: .orange) }
+        }
+        .accessibilityIdentifier("account.audience.showFaces")
+        #endif
+    }
+
+    /// Show Who Watched on Title Pages: a title's own Audience row, on this device only (#6311, #6312). On by default.
+    @ViewBuilder private var titlePageFacesRow: some View {
+        #if os(tvOS)
+        TVSettingsToggle(title: L10n.text("Show Who Watched on Title Pages"), isOn: $showOnTitlePages)
+        #else
+        Toggle(isOn: $showOnTitlePages) {
+            Label { Text(L10n.text("Show Who Watched on Title Pages")) } icon: { SettingsIcon(symbol: "person.2.fill", tint: .orange) }
+        }
+        .accessibilityIdentifier("account.audience.showOnTitlePages")
+        #endif
+    }
+
+    /// The profile others open, as they see it, with its Share button (the link to its web page, or a picture).
+    private func myProfileRow(_ id: String) -> some View {
+        SettingsLinkRow(symbol: "person.crop.circle.fill", tint: .blue, title: L10n.text("View My Profile")) {
+            AudienceProfileView(id: id, person: .me ?? Audience.Person(id: id, name: "", avatar: nil))
+        }
+        .accessibilityIdentifier("account.audience.profile")
+    }
+
+    private func setHistoryShown(_ shown: Bool) {
+        error = nil
+        notice = nil
+        Task {
+            do { try await accounts.setHistoryShown(shown) } catch { show(error) }
+        }
+    }
+
+    private func setSharing(_ sharing: Bool) {
+        error = nil
+        notice = nil
+        Task {
+            do { try await accounts.setSharing(sharing) } catch { show(error) }
+        }
+    }
+
     private func setSupporterShown(_ shown: Bool) {
         error = nil
         notice = nil
@@ -436,8 +539,13 @@ struct AccountView: View {
                         GridRow { tiles[2]; tiles[3] }
                     }
                 }
+                #if os(iOS)
+                // The tiles' glass shadow spreads past the row's edges; a plain cell clips it off in a hard line (#6228).
+                .settingsCardRow()
+                #else
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
+                #endif
             } header: {
                 // The whole explanation, one tap from the tiles.
                 HStack {
@@ -532,8 +640,16 @@ struct AccountView: View {
         SettingsGroup(title: L10n.text("Contribute Code"),
                       footer: L10n.text("Put “Yingxia account: %@” in the description of your pull request on GitHub, or your Telegram @username. Each one merged earns %lld points; easy ones earn fewer.",
                                         account.id, rules.pullRequest)) {
-            ForEach(account.pullRequests ?? []) { pull in
+            let pulls = account.pullRequests ?? []
+            ForEach(showsAllPullRequests ? pulls : Array(pulls.prefix(5))) { pull in
                 pullRequestRow(pull, rules: rules)
+            }
+            if pulls.count > 5 {
+                Button { showsAllPullRequests.toggle() } label: {
+                    SettingsRow(symbol: showsAllPullRequests ? "chevron.up" : "chevron.down", tint: .gray,
+                                title: L10n.text(showsAllPullRequests ? "Show Less" : "Show All"))
+                }
+                .buttonStyle(.plain)
             }
             SettingsRow(symbol: "number.circle.fill", tint: .gray, title: L10n.text("Account ID")) {
                 HStack(spacing: 10) {

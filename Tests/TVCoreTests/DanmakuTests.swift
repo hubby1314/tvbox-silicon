@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import TVCore
 
@@ -21,6 +22,32 @@ struct DanmakuTests {
         #expect(comments.map(\.text) == ["前方高能", "top"])
         #expect(comments[0].time == 61.5 && comments[0].position == .scroll && comments[0].color == 0xFF0000)
         #expect(comments[1].position == .top)
+    }
+
+    @Test func aRefusedVideoIsNotAskedOnAndAnAnsweredOneIsNotAskedAgain() async {
+        // #5639: every segment of a long video at once, on every opening, made the service refuse; the refusal read as no comments.
+        #expect(BilibiliDanmaku.isRefusal(Data(#"{"code":-352,"message":"-352","ttl":1}"#.utf8)))
+        #expect(!BilibiliDanmaku.isRefusal(Data(element(ms: 1_000, mode: 1, color: 0, text: "a"))) && !BilibiliDanmaku.isRefusal(Data()))
+        let asked = OSAllocatedUnfairLock(initialState: [Int]())
+        let one = Danmaku(time: 1, position: .scroll, text: "a")
+        // Refused in the first few: the rest of the 24 segments are left alone, and nothing is kept.
+        let refused = await BilibiliDanmaku.load(cid: "test-refused", duration: 24 * 360) { index in
+            asked.withLock { $0.append(index) }
+            return index == 2 ? .refused : .comments([one])
+        }
+        #expect(refused.count == BilibiliDanmaku.wave - 1 && asked.withLock { $0.sorted() } == Array(1...BilibiliDanmaku.wave))
+        asked.withLock { $0 = [] }
+        let again = await BilibiliDanmaku.load(cid: "test-refused", duration: 24 * 360) { index in
+            asked.withLock { $0.append(index) }
+            return .comments([Danmaku(time: Double(24 - index), position: .scroll, text: "b")])
+        }
+        #expect(again.count == 24 && again.map(\.time) == again.map(\.time).sorted() && asked.withLock { $0.count } == 24)
+        // Answered in full: opening the same video again asks for nothing.
+        let kept = await BilibiliDanmaku.load(cid: "test-refused", duration: 24 * 360) { _ in
+            Issue.record("asked again")
+            return .refused
+        }
+        #expect(kept.count == 24)
     }
 
     @Test func layoutKeepsCommentsApartAndDropsWhatDoesNotFit() {
@@ -71,9 +98,9 @@ struct DanmakuTests {
     }
 
     @Test func styleMenuKeepsTheStoredChoice() {
-        #expect(DanmakuStyle.fontSizes(including: 22) == [16, 18, 20, 22, 26, 30, 36])
+        #expect(DanmakuStyle.fontSizes(including: 22) == [16, 18, 20, 22, 24, 26, 30, 36])
         // A size or opacity the sheet's slider set between the menu's choices is still listed, so it shows as chosen.
-        #expect(DanmakuStyle.fontSizes(including: 24) == [16, 18, 20, 22, 24, 26, 30, 36])
+        #expect(DanmakuStyle.fontSizes(including: 28) == [16, 18, 20, 22, 24, 26, 28, 30, 36])
         #expect(DanmakuStyle.opacities(including: 0.85) == [1, 0.85, 0.7, 0.5, 0.3])
         #expect(DanmakuStyle.opacities(including: 0.6) == [1, 0.85, 0.7, 0.6, 0.5, 0.3])
         #expect(DanmakuStyle.textScale(33) == 1.5 && DanmakuStyle.textScale(80) == 36 / 22.0 && DanmakuStyle.textScale(.nan) == 1)

@@ -265,6 +265,23 @@ private func resolver(_ providers: [any MusicStreamProvider], health: MusicHealt
     #expect(try JSONDecoder().decode([MusicProviderID].self, from: saved) == [.lx, two.id])
 }
 
+// #5698: the same channel listed twice showed as two rows whose switches moved together.
+@Test func aChannelListedTwiceIsOneChannel() throws {
+    let json = try JSONDecoder().decode(JSONValue.self, from: Data(#"""
+    {"api":"/x.js",
+     "channels":[{"id":"hyw","name":"HYW","platforms":["qq"]},
+                 {"id":"hyw","name":"HYW","platforms":["netease"],"budget":30},
+                 {"id":"two","name":"Two","platforms":["kuwo"]}],
+     "order":[["qq","hyw"],["netease","hyw"],["kuwo","two"]]}
+    """#.utf8))
+    let listing = try #require(CloudMusic.Listing(json: json))
+    #expect(listing.channels.map(\.id.rawValue) == ["hyw", "two"])
+    let hyw = try #require(listing.channel(MusicProviderID(rawValue: "hyw")))
+    // Both entries' catalogs survive, so a route through either is kept.
+    #expect(hyw.platforms == [.qq, .netease] && hyw.budget == 30)
+    #expect(listing.routes.order.map { $0.platform.rawValue + ":" + $0.provider.rawValue } == ["qq:hyw", "netease:hyw", "kuwo:two"])
+}
+
 @Test func gdRequestsEncodeTheQueryAndShareOneBudget() async throws {
     let health = MusicHealth(file: nil)
     let transport = FakeTransport { request in
@@ -493,6 +510,25 @@ private struct SourcesProvider: MusicStreamAlternatives {
     let nothing = MusicResolver(routes: .test, providers: [blocked, gd], prober: MusicProber(transport: audioTransport(), inspector: nil), health: MusicHealth(file: nil),
                                 companions: MusicCompanionFinder(catalogs: [FakeCatalog(platform: .netease) { _ in [neteaseTrack("倒强", ["别人"], duration: 271, id: "1")] }]))
     await #expect(throws: MusicProviderError.upstreamRisk) { try await nothing.select(track, preference: .losslessPreferred) }
+}
+
+@Test func aSongWhoseOwnCatalogHasNoChannelIsLookedUpInTheOthers() async throws {
+    // #5297: with the QQ Music channels turned off, a QQ Music song failed at once ("no resource") although the
+    // NetEase channel that had been playing it through the lookup was still on.
+    let track = qqTrack("倒强", ["五月天"], duration: 271.2, id: "qqmid")
+    let gd = FakeProvider(id: .gdstudio, platforms: [.netease]) { id in
+        #expect(id == "386175")
+        return stream("/flac/16/44100/271.3")
+    }
+    let netease = FakeCatalog(platform: .netease) { _ in [neteaseTrack("倒强", ["五月天"], duration: 271.0, id: "386175")] }
+    let resolver = MusicResolver(routes: .test, providers: [gd], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [netease]))
+    let selection = try await resolver.select(track, preference: .losslessPreferred)
+    #expect(selection.candidate.provider == .gdstudio && selection.track.ids[.netease] == "386175")
+    // No same recording there: still "no resource", as before.
+    let nothing = MusicResolver(routes: .test, providers: [gd], prober: MusicProber(transport: audioTransport(), inspector: nil), health: MusicHealth(file: nil),
+                                companions: MusicCompanionFinder(catalogs: [FakeCatalog(platform: .netease) { _ in [neteaseTrack("倒强", ["别人"], duration: 271, id: "1")] }]))
+    await #expect(throws: MusicProviderError.noResource) { try await nothing.select(track, preference: .losslessPreferred) }
 }
 
 @Test func anExtensionSongFindsItsLyricsThroughACatalog() async throws {
@@ -1241,6 +1277,25 @@ private struct FakeCatalog: MusicCatalogSource {
 }
 
 // MARK: - Cover sizes
+
+@Test func extensionAndSpiderCountAsAddedChannelsNotJustLX() {
+    // #979: with only LX a miss says a channel subscription is missing. But an enabled music extension or marked
+    // spider is a channel the listener added too (#6643): a failure there must show its real cause, not claim that
+    // no subscription lists music channels.
+    let lx = EmptyMusicProvider(id: .lx, platforms: [])
+    let ext = EmptyMusicProvider(id: .extension, platforms: [])
+    let spider = EmptyMusicProvider(id: .spider, platforms: [])
+    let listed = EmptyMusicProvider(id: .vkeys, platforms: [])
+
+    #expect(!MusicResolver.listsChannels(besidesLX: []))
+    #expect(!MusicResolver.listsChannels(besidesLX: [lx]))
+    #expect(MusicResolver.listsChannels(besidesLX: [ext]))
+    #expect(MusicResolver.listsChannels(besidesLX: [spider]))
+    #expect(MusicResolver.listsChannels(besidesLX: [listed]))
+    #expect(MusicResolver.listsChannels(besidesLX: [lx, ext]))
+    #expect(MusicResolver.listsChannels(besidesLX: [lx, spider]))
+    #expect(MusicResolver.listsChannels(besidesLX: [ext, spider, lx]))
+}
 
 @Test func coversAskTheCDNForTheSideTheyAreDrawnAt() throws {
     // QQ serves up to 800 (1000 answered 404 in testing, 2026-11-30).

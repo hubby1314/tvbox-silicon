@@ -328,6 +328,8 @@ int64_t tvm_start_time(const TVMInput *input) {
     return input->format->start_time == AV_NOPTS_VALUE ? 0 : input->format->start_time;
 }
 
+int tvm_has_start_time(const TVMInput *input) { return input->format->start_time != AV_NOPTS_VALUE; }
+
 int tvm_stream_count(const TVMInput *input) { return (int)input->format->nb_streams; }
 
 static int64_t microseconds(int64_t value, AVRational base) {
@@ -514,6 +516,7 @@ struct TVMCursor {
     AVPacket *packet, *encoded;
     AVFrame *frame;
     int64_t start, end, readPosition;
+    int64_t audioNotBefore;
     const uint8_t *active;
     void *context;
     TVMWriteFunction write;
@@ -702,6 +705,9 @@ static int close_mux(Track *track) {
 /// Writes a packet already on the output clock (before the offset), in fragments of about a second.
 static int write_out(Track *track, AVPacket *packet) {
     if (!track->mux) return 0;
+    // A converted audio encoder can emit priming packets earlier than the common recovery boundary.
+    if (track->type == AVMEDIA_TYPE_AUDIO && track->owner->audioNotBefore != INT64_MIN && packet->pts != AV_NOPTS_VALUE &&
+        packet->pts < av_rescale_q(track->owner->audioNotBefore, AV_TIME_BASE_Q, track->outBase)) return 0;
     if (packet->pts != AV_NOPTS_VALUE) packet->pts += track->outOffset;
     if (packet->dts != AV_NOPTS_VALUE) packet->dts += track->outOffset;
     if (packet->dts == AV_NOPTS_VALUE) packet->dts = packet->pts;
@@ -1038,6 +1044,9 @@ static int open_decoder(Track *track) {
     const AVPacketSideData *dovi = av_packet_side_data_get(track->in->codecpar->coded_side_data, track->in->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
     track->profile5 = dovi && dovi->size >= sizeof(AVDOVIDecoderConfigurationRecord) && ((const AVDOVIDecoderConfigurationRecord *)dovi->data)->dv_profile == 5;
     decoder->thread_count = 0;
+    // VP9 is decoded on the CPU, to be converted: each frame thread holds 4K frames of its own, and the encoder sets the
+    // pace anyway. A 4K60 YouTube segment took 312 MB at 19 threads and 135 MB at 4, both faster than the encoder.
+    if (track->in->codecpar->codec_id == AV_CODEC_ID_VP9) decoder->thread_count = 4;
     decoder->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     // A picture tone mapped on the media engine is decoded there too; FFmpeg decodes it itself when it can't.
     if (track->spec.toneMap && hardware_device(track)) {
@@ -1105,7 +1114,39 @@ static int audio_rate(const Track *track) {
     return rate >= 8000 && rate <= 48000 ? rate : 48000;
 }
 
+int tvm_encoder_available(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
+
+static int converts_audio(const Track *track) { return track->spec.mode == TVMModeAAC || track->spec.mode == TVMModeFLAC; }
+
+/// FLAC for sound that is lossless in the file: every channel, in the order FLAC itself gives each count (7.1 is
+/// L R C LFE Lb Rb Ls Rs), which an MP4 has no other place to name. 24 bits where the file has more than 16.
+static int open_flac_encoder(Track *track, AVCodecContext **out) {
+    static const AVChannelLayout layouts[] = {
+        AV_CHANNEL_LAYOUT_MONO, AV_CHANNEL_LAYOUT_STEREO, AV_CHANNEL_LAYOUT_SURROUND, AV_CHANNEL_LAYOUT_QUAD,
+        AV_CHANNEL_LAYOUT_5POINT0, AV_CHANNEL_LAYOUT_5POINT1, AV_CHANNEL_LAYOUT_6POINT1, AV_CHANNEL_LAYOUT_7POINT1};
+    const AVCodec *codec = avcodec_find_encoder_by_name("flac");
+    if (!codec) return AVERROR_ENCODER_NOT_FOUND;
+    if (track->spec.channels < 1 || track->spec.channels > 8) return AVERROR(EINVAL);
+    AVCodecContext *encoder = avcodec_alloc_context3(codec);
+    if (!encoder) return AVERROR(ENOMEM);
+    const AVCodecParameters *par = track->in->codecpar;
+    int bits = par->bits_per_raw_sample > 0 ? par->bits_per_raw_sample : par->bits_per_coded_sample;
+    enum AVSampleFormat format = av_get_packed_sample_fmt(par->format);
+    int deep = bits > 16 || (bits <= 0 && format != AV_SAMPLE_FMT_S16 && format != AV_SAMPLE_FMT_U8);
+    encoder->sample_rate = audio_rate(track);
+    encoder->ch_layout = layouts[track->spec.channels - 1];
+    encoder->sample_fmt = deep ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_S16;
+    if (deep) encoder->bits_per_raw_sample = 24;
+    encoder->time_base = (AVRational){1, encoder->sample_rate};
+    encoder->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    int status = avcodec_open2(encoder, codec, NULL);
+    if (status < 0) { avcodec_free_context(&encoder); return status; }
+    *out = encoder;
+    return 0;
+}
+
 static int open_audio_encoder(Track *track, AVCodecContext **out) {
+    if (track->spec.mode == TVMModeFLAC) return open_flac_encoder(track, out);
     const AVCodec *codec = avcodec_find_encoder_by_name("aac_at");
     if (!codec) return AVERROR_ENCODER_NOT_FOUND;
     AVCodecContext *encoder = avcodec_alloc_context3(codec);
@@ -1219,6 +1260,7 @@ TVMCursor *tvm_cursor_create(TVMInput *input, const TVMTrack *tracks, int count,
     cursor->offset = offset;
     cursor->videoStream = -1;
     cursor->nextStart = INT64_MIN;
+    cursor->audioNotBefore = INT64_MIN;
     cursor->untouched = 1;
     for (int i = 0; i < streams; i++) cursor->trackOf[i] = -1;
     for (int i = 0; i < count; i++) {
@@ -1234,7 +1276,7 @@ TVMCursor *tvm_cursor_create(TVMInput *input, const TVMTrack *tracks, int count,
             cursor->videoStream = tracks[i].stream;
             track->outBase = (AVRational){1, 90000};
         } else if (track->type == AVMEDIA_TYPE_AUDIO) {
-            track->outBase = (AVRational){1, track->spec.mode == TVMModeAAC ? audio_rate(track) : (track->in->codecpar->sample_rate > 0 ? track->in->codecpar->sample_rate : 48000)};
+            track->outBase = (AVRational){1, converts_audio(track) ? audio_rate(track) : (track->in->codecpar->sample_rate > 0 ? track->in->codecpar->sample_rate : 48000)};
         } else track->outBase = AV_TIME_BASE_Q;
         track->outOffset = av_rescale_q(offset, AV_TIME_BASE_Q, track->outBase);
         track->nextSample = track->lastFramePts = AV_NOPTS_VALUE;
@@ -1256,6 +1298,10 @@ static void clear_pending(TVMCursor *cursor) {
     for (int i = 0; i < cursor->pendingCount; i++)
         av_packet_free(&cursor->pending[(cursor->pendingHead + i) % cursor->pendingCapacity]);
     cursor->pendingHead = cursor->pendingCount = 0;
+}
+
+void tvm_cursor_audio_not_before(TVMCursor *cursor, int64_t timestamp) {
+    if (cursor) cursor->audioNotBefore = timestamp;
 }
 
 void tvm_cursor_free(TVMCursor *cursor) {
@@ -1435,7 +1481,7 @@ static int feed_audio(TVMCursor *cursor, Track *track, AVFrame *frame) {
         // channel folded together peaking at once still fits: 4.6 dB quieter for 7.1 into 5.1, 7.7 dB for 5.1 into
         // stereo, the dialogue in the centre with it (#1406). Mixes never peak in every channel at once, so a fold
         // keeps the levels as mixed: in floating point, where FFmpeg doesn't scale, and `soften` rounds off overs.
-        track->folding = frame->ch_layout.nb_channels > encoder->ch_layout.nb_channels;
+        track->folding = frame->ch_layout.nb_channels > encoder->ch_layout.nb_channels && encoder->sample_fmt == AV_SAMPLE_FMT_S16;
         status = swr_alloc_set_opts2(&track->resampler, &encoder->ch_layout, track->folding ? AV_SAMPLE_FMT_FLT : encoder->sample_fmt,
                                      encoder->sample_rate, &frame->ch_layout, frame->format, frame->sample_rate, 0, NULL);
         if (status < 0 || (status = swr_init(track->resampler)) < 0) { swr_free(&track->resampler); return status; }
@@ -1940,7 +1986,7 @@ static int route(TVMCursor *cursor, AVPacket *packet) {
     } else if (track->type == AVMEDIA_TYPE_AUDIO) {
         // Converted sound goes on past the end until the encoder has given every packet before it (#4332).
         if (past && (track->spec.mode == TVMModeCopy || track->reached)) { track->ended = 1; return push_pending(cursor, packet); }
-        if (time != AV_NOPTS_VALUE && time < cursor->start) { av_packet_unref(packet); return 0; }
+        if (time != AV_NOPTS_VALUE && time < FFMAX(cursor->start, cursor->audioNotBefore)) { av_packet_unref(packet); return 0; }
         track->started = 1;
         status = track->spec.mode == TVMModeCopy ? copy_audio(track, packet) : convert_audio(cursor, track, packet);
         if (past && track->reached) track->ended = 1;
@@ -2119,7 +2165,7 @@ int tvm_cursor_init(TVMCursor *cursor, int index, void *context, TVMWriteFunctio
     if (track->type != AVMEDIA_TYPE_VIDEO && track->type != AVMEDIA_TYPE_AUDIO) return fail(error, errorSize, AVERROR(EINVAL), "init");
     AVCodecContext *encoder = NULL;
     int status = 0;
-    if (track->spec.mode == TVMModeAAC) status = open_audio_encoder(track, &encoder);
+    if (converts_audio(track)) status = open_audio_encoder(track, &encoder);
     else if (track->spec.mode == TVMModeH264 || track->spec.mode == TVMModeHEVC) status = open_video_encoder(track, &encoder);
     if (status < 0) return fail(error, errorSize, status, "encoder");
     if (track->delayed && !encoder && (status = load_sample(cursor, track)) < 0) return fail(error, errorSize, status, "first packet");
@@ -2159,6 +2205,10 @@ int tvm_cursor_segment(TVMCursor *cursor, int64_t start, int64_t end, const uint
     cursor->context = context; cursor->write = write; cursor->cue = cue; cursor->active = active;
     cursor->start = start; cursor->end = end;
     cursor->readPosition = INT64_MIN;
+    // A read given up for another segment (or one that failed) leaves its error on the reader for good, and FFmpeg
+    // hands a reader's old error back in place of the end of the file: the last segment then failed every time it
+    // was asked for, and the film never reached its end (#5148). Each segment starts with a reader that has none.
+    if (cursor->input->format->pb) cursor->input->format->pb->error = 0;
     int status = 0;
     if (cursor->nextStart == INT64_MIN || start != cursor->nextStart) {
         if ((status = reposition(cursor, start)) < 0) { fail(error, errorSize, status, "seek"); goto done; }
@@ -2169,7 +2219,7 @@ int tvm_cursor_segment(TVMCursor *cursor, int64_t start, int64_t end, const uint
             track->ended = 0;
             if (track->type == AVMEDIA_TYPE_VIDEO && track->spec.mode == TVMModeCopy) track->started = 0;
             // Sound left out of this segment starts afresh when it is wanted again, not with what it held.
-            if (track->spec.mode == TVMModeAAC && !active[i] && track->encoder) reset_track(track);
+            if (converts_audio(track) && !active[i] && track->encoder) reset_track(track);
             track->reached = 0;
         }
     }
@@ -2187,7 +2237,7 @@ int tvm_cursor_segment(TVMCursor *cursor, int64_t start, int64_t end, const uint
         if (!active[i] || (track->type != AVMEDIA_TYPE_VIDEO && track->type != AVMEDIA_TYPE_AUDIO)) continue;
         // A converted track's writer takes its parameters from the encoder: audio keeps one across
         // segments (its priming would otherwise gap every segment), video opens one per segment.
-        if (track->spec.mode == TVMModeAAC && !track->encoder) status = open_audio_encoder(track, &track->encoder);
+        if (converts_audio(track) && !track->encoder) status = open_audio_encoder(track, &track->encoder);
         else if (track->type == AVMEDIA_TYPE_VIDEO && track->spec.mode != TVMModeCopy) {
             avcodec_free_context(&track->encoder);
             status = open_video_encoder(track, &track->encoder);

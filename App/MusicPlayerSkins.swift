@@ -79,6 +79,22 @@ enum MusicPlayerSkin: String, CaseIterable, Identifiable, Sendable {
         return L10n.text("Glass and Studio are for Pro members.") + "\n"
             + (any ? L10n.text("Free tries left: %@", left) : L10n.text("Your free tries are used up."))
     }
+    /// A locked style picked in the Music page's Player Style menu, for the notice there (MusicSkinRefusalToast with
+    /// `picks`): the menu shows only a lock, so picking says what the lock means (#5373).
+    private(set) var pick: UUID?
+    private(set) var picked = MusicPlayerSkin.glass
+    /// The notice's second line: the tries left of the style picked, or that they're used up.
+    func triesNote(_ skin: MusicPlayerSkin) -> String {
+        triesLeft(skin) > 0 ? L10n.text("Free tries left: %@", L10n.text("%@ %d", skin.name, triesLeft(skin)))
+            : L10n.text("Your free tries of %@ are used up.", skin.name)
+    }
+    func notePick(_ skin: MusicPlayerSkin) {
+        guard skin.proOnly, MusicPlayerSkin.offered.contains(skin), !AccountStore.shared.isPro else { pick = nil; return }
+        picked = skin
+        pick = UUID()
+        AccessibilityNotification.Announcement(L10n.text("Glass and Studio are for Pro members.") + " " + triesNote(skin)).post()
+    }
+    func clearPick(_ id: UUID) { if pick == id { pick = nil } }
     @ObservationIgnored private var open = false
     /// The styles this opening already used a try on: switching back to one is free until Now Playing closes.
     @ObservationIgnored private var triedThisOpening: Set<MusicPlayerSkin> = []
@@ -135,11 +151,13 @@ struct MusicPlayerStyleButton: View {
 
     var body: some View {
         Menu {
-            Picker(L10n.text("Player Style"), selection: $skin) {
-                ForEach(MusicPlayerSkin.offered) { Text($0.name).tag($0) }
+            // A lock on the styles Pro brings, instead of the paragraph under the menu: the paragraph made the menu
+            // tall for one line of it (#5373). Picking a locked style says what the lock means, in a notice over the
+            // page (MusicSkinAccess.notePick); the settings page keeps the whole note.
+            Picker(L10n.text("Player Style"), selection: Binding(get: { skin }, set: { skin = $0; MusicSkinAccess.shared.notePick($0) })) {
+                MusicPlayerStyleChoices()
             }
             .pickerStyle(.inline)
-            if !AccountStore.shared.isPro { Text(MusicSkinAccess.shared.note) }
         } label: {
             #if os(tvOS)
             Label(L10n.text("Player Style"), systemImage: "paintpalette")
@@ -158,8 +176,37 @@ struct MusicPlayerStyleButton: View {
     }
 }
 
+/// The styles as the rows of a Player Style menu: a lock on the ones Pro brings, for anyone without Pro (#5373).
+struct MusicPlayerStyleChoices: View {
+    var body: some View {
+        let locked = !AccountStore.shared.isPro && MusicPlayerSkin.offered.contains(where: \.proOnly)
+        ForEach(MusicPlayerSkin.offered) { style in
+            if !locked {
+                Text(style.name).tag(style)
+            } else if style.proOnly {
+                Label(style.name, menuIcon: "lock.fill").tag(style)
+            } else {
+                #if os(iOS)
+                // iOS 26 menus draw a row's picture before its name and start a row without one further left: an
+                // empty picture keeps the free styles' names in line with the locked ones'.
+                Label { Text(style.name) } icon: { Image(uiImage: Self.blank) }.tag(style)
+                #else
+                Text(style.name).tag(style)
+                #endif
+            }
+        }
+    }
+
+    #if os(iOS)
+    private static let blank = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20)).image { _ in }
+    #endif
+}
+
 /// Over Now Playing, for a few seconds after a free try was refused: the styles but Standard are for Pro members.
+/// With `picks`, over the Music page instead, after a locked style was picked in its Player Style menu: the same
+/// line, and the tries left of that style.
 struct MusicSkinRefusalToast: ViewModifier {
+    var picks = false
     @State private var access = MusicSkinAccess.shared
 
     #if os(tvOS)
@@ -169,23 +216,29 @@ struct MusicSkinRefusalToast: ViewModifier {
     #else
     private static let icon: CGFloat = 24, title: CGFloat = 15, hint: CGFloat = 13, height: CGFloat = 52, spacing: CGFloat = 10, inset: CGFloat = 8
     #endif
+    /// From the top of the Music page, under its bar.
+    #if os(tvOS)
+    private static let pageInset: CGFloat = 40
+    #else
+    private static let pageInset: CGFloat = 8
+    #endif
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .top) {
             ZStack {
-                if let id = access.refusal {
+                if let id = picks ? access.pick : access.refusal {
                     label
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .task(id: id) {
                             try? await Task.sleep(for: .seconds(3.5))
                             guard !Task.isCancelled else { return }
-                            withAnimation(.smooth(duration: 0.3)) { access.clear(id) }
+                            withAnimation(.smooth(duration: 0.3)) { if picks { access.clearPick(id) } else { access.clear(id) } }
                         }
                 }
             }
-            .padding(.top, Self.inset)
+            .padding(.top, picks ? Self.pageInset : Self.inset)
             .padding(.horizontal, 16)
-            .animation(.smooth(duration: 0.35), value: access.refusal)
+            .animation(.smooth(duration: 0.35), value: picks ? access.pick : access.refusal)
             .allowsHitTesting(false)
         }
     }
@@ -198,7 +251,8 @@ struct MusicSkinRefusalToast: ViewModifier {
                 .background(Circle().fill(Color(red: 0.62, green: 0.4, blue: 0.95)))
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.text("Glass and Studio are for Pro members.")).font(.system(size: Self.title, weight: .semibold))
-                Text(L10n.text("Your free tries of %@ are used up.", access.refused.name)).font(.system(size: Self.hint)).foregroundStyle(.white.opacity(0.7))
+                Text(picks ? access.triesNote(access.picked) : L10n.text("Your free tries of %@ are used up.", access.refused.name))
+                    .font(.system(size: Self.hint)).foregroundStyle(.white.opacity(0.7))
             }
             .lineLimit(1).minimumScaleFactor(0.7)
         }
@@ -217,7 +271,7 @@ struct MusicSkinRefusalToast: ViewModifier {
 enum MusicSkinParts {
     /// "Artist — Album".
     static func byline(_ track: MusicTrack?) -> String {
-        [track?.artistLine, track?.album].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " — ")
+        [track?.displayArtistLine, track?.displayAlbum].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " — ")
     }
 
     /// The songs after this one, with their places in the queue.
@@ -312,7 +366,9 @@ struct MusicPlayerStyleSection: View {
 /// unlit. While they load, and when there are none, one quiet line says so.
 struct MusicSkinLyrics: View {
     @Environment(Store.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("musicShowsTranslation") private var showsTranslation = true
+    @AppStorage(MusicLyricRomanization.key) private var showsRomanization = false
     /// Lines shown, counting the current one, and how many of them come before it.
     var lines = 4
     var before = 1
@@ -324,37 +380,52 @@ struct MusicSkinLyrics: View {
 
     var body: some View {
         let music = store.music
+        // The listener's face, size, spacing and colours (#4604); each is the style's own by default.
+        let look = MusicLyricsLook.shared
         if let lyrics = music.lyrics, !lyrics.lines.isEmpty {
             let all = lyrics.lines
             let current = lyrics.synced ? music.currentLyric : nil
-            let start = min(max(0, (current ?? 0) - (current == nil ? 0 : before)), max(0, all.count - lines))
-            let shown = Array(start..<min(all.count, start + lines))
-            VStack(alignment: .leading, spacing: size * 0.6) {
+            let activeIndices = music.currentLyricIndices
+            let primaryAgent = MusicLyricAlignment.primaryAgent(in: lyrics)
+            // With Show Next Line on (#4848), two lines are the one being sung and the next, not the one before.
+            let shown = Array(MusicLyrics.window(current: current, count: lines, total: all.count, before: before,
+                                                 showsNext: look.showsNextLine))
+            VStack(alignment: .leading, spacing: size * look.scale * 0.6 * look.lineSpacing) {
                 ForEach(shown, id: \.self) { index in
-                    line(all[index], now: index == current, synced: lyrics.synced, music: music)
+                    line(all[index], now: activeIndices.contains(index), synced: lyrics.synced, music: music,
+                         alignment: MusicLyricAlignment.shown(for: all[index], primaryAgent: primaryAgent))
                         // The line leaving fades out quickly, so it never shows over the one taking its place.
-                        .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 12)),
-                                                removal: .opacity.animation(.easeOut(duration: 0.12))))
+                        .transition(reduceMotion ? .opacity : .asymmetric(insertion: .opacity.combined(with: .offset(y: 12)),
+                                                                                        removal: .opacity.animation(.easeOut(duration: 0.12))))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .animation(.smooth(duration: 0.4), value: current)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.4), value: current)
         } else if let note = music.lyricsLoading || music.busy ? L10n.text("Loading…") : empty {
-            Text(note).font(.system(size: size)).foregroundStyle(dim).frame(maxWidth: .infinity, alignment: .leading)
+            Text(note).font(.system(size: size)).foregroundStyle(look.upcoming(dim)).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func line(_ line: MusicLyricLine, now: Bool, synced: Bool, music: MusicPlaybackSession) -> some View {
+    private func line(_ line: MusicLyricLine, now: Bool, synced: Bool, music: MusicPlaybackSession,
+                      alignment: MusicLyricAlignment) -> some View {
         let text = line.text.trimmingCharacters(in: .whitespaces)
-        return VStack(alignment: .leading, spacing: 3) {
+        let look = MusicLyricsLook.shared
+        let scale: CGFloat = (line.isBackground == true ? 0.72 : 1) * look.scale
+        let dim = look.upcoming(dim)
+        return VStack(alignment: alignment.horizontal, spacing: 3) {
             Text(text.isEmpty ? "♪" : text)
-                .font(.system(size: now ? currentSize : size, weight: now ? .semibold : .regular))
-                .foregroundStyle(now ? lit : dim)
+                .font(look.font(size: (now ? currentSize : size) * scale, weight: now ? .semibold : .regular))
+                .foregroundStyle(now ? look.sung(lit) : dim)
                 .lineLimit(2)
+            if now, showsRomanization, let romanization = line.romanization, !romanization.isEmpty {
+                Text(romanization).font(look.font(size: size * 0.9 * scale, weight: .regular)).foregroundStyle(dim).lineLimit(1)
+            }
             if now, showsTranslation, let translation = line.translation, !translation.isEmpty {
-                Text(translation).font(.system(size: size * 0.9)).foregroundStyle(dim).lineLimit(1)
+                Text(translation).font(look.font(size: size * 0.9 * scale, weight: .regular)).foregroundStyle(dim).lineLimit(1)
             }
         }
+        .multilineTextAlignment(alignment.text)
+        .frame(maxWidth: .infinity, alignment: alignment.frame)
         .fixedSize(horizontal: false, vertical: true)
         .contentShape(.rect)
         .onTapGesture { if synced { music.seek(toLyric: line) } }
@@ -583,7 +654,7 @@ struct MusicGlassNowPlaying<Menu: View>: View {
                 .glassInk(ink, secondary: true)
                 .padding(.top, 6)
             VStack(alignment: .leading, spacing: 10) {
-                if let album = music.track?.album, !album.isEmpty, album != music.track?.title { infoRow("opticaldisc", album, ink: ink) }
+                if let album = music.track?.album, !album.isEmpty, album != music.track?.title { infoRow("opticaldisc", ContentText.display(album), ink: ink) }
                 if let format = MusicSkinParts.format(music) { infoRow("waveform", format, ink: ink) }
                 if let failure = music.failure { infoRow("exclamationmark.triangle", failure, ink: ink) }
                 else if music.phase == .resolving { infoRow("antenna.radiowaves.left.and.right", L10n.text("Finding the best channel…"), ink: ink) }
@@ -642,7 +713,7 @@ struct MusicGlassNowPlaying<Menu: View>: View {
         return Button { music.jump(to: index) } label: {
             HStack(spacing: 12) {
                 Image(systemName: "music.note").font(.system(size: 13, weight: .medium)).frame(width: 18).glassInk(ink, secondary: true)
-                Text(track.title).font(.system(size: 15, weight: .medium)).lineLimit(1).glassInk(ink)
+                Text(track.displayTitle).font(.system(size: 15, weight: .medium)).lineLimit(1).glassInk(ink)
                 Spacer(minLength: 8)
                 if let duration = track.duration {
                     Text(MusicTime.text(duration)).font(.system(size: 14)).monospacedDigit().glassInk(ink, secondary: true)
@@ -671,10 +742,12 @@ struct MusicGlassNowPlaying<Menu: View>: View {
 
     private func controlPane(_ music: MusicPlaybackSession) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(MusicTime.text(music.seekingTo ?? music.position))
-                .font(.system(size: 52, weight: .bold)).monospacedDigit()
-                .foregroundStyle(Self.red)
-                .contentTransition(.numericText())
+            HStack(alignment: .center) {
+                MusicGlassElapsedTime(size: 52)
+                Spacer(minLength: 12)
+                // Like, across from the clock: the song's one-tap keep (#5519).
+                MusicLikeCurrentButton(size: 17, frame: 38, on: Self.red, off: .white.opacity(0.8)) { Circle().fill(.white.opacity(0.1)) }
+            }
             MusicScrubber().padding(.top, 10)
             transport(music).padding(.top, 14)
             Rectangle().fill(.white.opacity(0.14)).frame(height: 0.5).padding(.top, 22)
@@ -746,6 +819,21 @@ struct MusicGlassNowPlaying<Menu: View>: View {
 }
 #endif
 
+#if !os(tvOS)
+/// The Glass clock on its own, so the quarter-second position ticks redraw only it, not the whole
+/// skin with its top buttons and song menu (#6000).
+private struct MusicGlassElapsedTime: View {
+    @Environment(Store.self) private var store
+    var size: CGFloat
+    var body: some View {
+        Text(MusicTime.text(store.music.seekingTo ?? store.music.position))
+            .font(.system(size: size, weight: .bold)).monospacedDigit()
+            .foregroundStyle(Color(red: 0.96, green: 0.26, blue: 0.19))
+            .contentTransition(.numericText())
+    }
+}
+#endif
+
 #if os(macOS) || os(iOS) || os(tvOS)
 /// The loading animation's dots (HeroDotGrid and its fBm, at the heroes' breathing pace) behind the dark panel: they drift
 /// while the song plays and hold still while it's paused. Each dot shows the cover under it, blurred, livelier and lifted
@@ -764,11 +852,16 @@ private struct GlassDotField: View {
         GeometryReader { proxy in
             let grid = HeroDotGrid(box: proxy.size, pitch: pitch, noiseScale: noiseScale)
             // Only the dots move: the blurred cover is drawn once, outside the clock (inside it, it was blurred again each frame).
+            // Where the shaders cannot run (#5551) the cover shows through a plain dim mask instead of the dots.
             paint(proxy.size).mask {
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: !playing || reduceMotion)) { context in
-                    let time = reduceMotion ? 0 : Float(context.date.timeIntervalSince(clock) * HeroCoverLook.breathing)
-                    Rectangle()
-                        .colorEffect(grid.dots(grid.values(time: time), pixel: Float(1 / max(displayScale, 1)), foot: false, dotSize: 0.3, glow: 0.3))
+                if DotShaders.supported {
+                    TimelineView(.animation(minimumInterval: 1 / 30, paused: !playing || reduceMotion)) { context in
+                        let time = reduceMotion ? 0 : Float(context.date.timeIntervalSince(clock) * HeroCoverLook.breathing)
+                        Rectangle()
+                            .colorEffect(grid.dots(grid.values(time: time), pixel: Float(1 / max(displayScale, 1)), foot: false, dotSize: 0.3, glow: 0.3))
+                    }
+                } else {
+                    Rectangle().fill(.white.opacity(0.35))
                 }
             }
         }
@@ -1001,7 +1094,7 @@ struct MusicGlassPhone<Menu: View>: View {
             VStack(alignment: .leading, spacing: 7) {
                 if let failure = music.failure { infoRow("exclamationmark.triangle", failure, ink: ink) }
                 else if music.phase == .resolving { infoRow("antenna.radiowaves.left.and.right", L10n.text("Finding the best channel…"), ink: ink) }
-                else if let album = music.track?.album, !album.isEmpty, album != music.track?.title { infoRow("opticaldisc", album, ink: ink) }
+                else if let album = music.track?.album, !album.isEmpty, album != music.track?.title { infoRow("opticaldisc", ContentText.display(album), ink: ink) }
                 if let format = MusicSkinParts.format(music) { infoRow("waveform", format, ink: ink) }
                 if roomy, let credit = MusicSkinParts.credit(music) { infoRow("info.circle", credit, ink: ink) }
             }
@@ -1035,10 +1128,11 @@ struct MusicGlassPhone<Menu: View>: View {
 
     private func controlPane(_ music: MusicPlaybackSession) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(MusicTime.text(music.seekingTo ?? music.position))
-                .font(.system(size: 40, weight: .bold)).monospacedDigit()
-                .foregroundStyle(Self.red)
-                .contentTransition(.numericText())
+            HStack(alignment: .center) {
+                MusicGlassElapsedTime(size: 40)
+                Spacer(minLength: 12)
+                MusicLikeCurrentButton(size: 17, frame: 38, on: Self.red, off: .white.opacity(0.8)) { Circle().fill(.white.opacity(0.1)) }
+            }
             MusicScrubber().padding(.top, 4)
             transport(music).padding(.top, 8)
             volume.padding(.top, 14)
@@ -1308,7 +1402,7 @@ struct MusicGlassTV: View {
                 .glassInk(ink, secondary: true)
                 .padding(.top, 8)
             VStack(alignment: .leading, spacing: 14) {
-                if let album = music.track?.album, !album.isEmpty, album != music.track?.title { infoRow("opticaldisc", album, ink: ink) }
+                if let album = music.track?.album, !album.isEmpty, album != music.track?.title { infoRow("opticaldisc", ContentText.display(album), ink: ink) }
                 if let format = MusicSkinParts.format(music) { infoRow("waveform", format, ink: ink) }
                 if let failure = music.failure { infoRow("exclamationmark.triangle", failure, ink: ink) }
                 else if music.phase == .resolving { infoRow("antenna.radiowaves.left.and.right", L10n.text("Finding the best channel…"), ink: ink) }
@@ -1352,7 +1446,7 @@ struct MusicGlassTV: View {
     private func upNextRow(_ track: MusicTrack, ink: LiquidGlassInk) -> some View {
         HStack(spacing: 16) {
             Image(systemName: "music.note").font(.system(size: 22, weight: .medium)).frame(width: 30).glassInk(ink, secondary: true)
-            Text(track.title).font(.system(size: 26, weight: .medium)).lineLimit(1).glassInk(ink)
+            Text(track.displayTitle).font(.system(size: 26, weight: .medium)).lineLimit(1).glassInk(ink)
             Spacer(minLength: 12)
             if let duration = track.duration {
                 Text(MusicTime.text(duration)).font(.system(size: 24)).monospacedDigit().glassInk(ink, secondary: true)

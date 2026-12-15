@@ -23,7 +23,7 @@ struct MangaView: View {
                                     // right click on the Mac. Without it this shelf could only open a comic, never remove one.
                                     .contextMenu {
                                         if let progress = store.history.first(where: { $0.id == comic.identity }) {
-                                            Button(L10n.text("Remove from History"), systemImage: "trash", role: .destructive) {
+                                            Button(L10n.text("Remove from History"), menuIcon: "trash", role: .destructive) {
                                                 store.forget(progress)
                                             }
                                         }
@@ -203,7 +203,7 @@ struct MangaSourceBrowse: View {
                     if hasCategories { openRoute?(Route { AnyView(MangaCategoriesView(source: source)) }) }
                 } label: {
                     HStack(spacing: 6) {
-                        Text(info.name).lineLimit(1)
+                        Text(ContentText.display(info.name)).lineLimit(1)
                         if hasCategories { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
                     }
                     .font(.subheadline.weight(.semibold))
@@ -613,10 +613,10 @@ private struct MangaSearchShelf: View {
                 MangaShelfRow(title: source.name, comics: comics,
                               route: Route { [source, keyword] in AnyView(MangaSourceResults(source: source.key, keyword: keyword)) })
             } else if comics == nil, failure == nil {
-                HStack(spacing: 10) { Text(source.name).font(.headline); ProgressView() }.padding(.horizontal, Layout.gutter)
+                HStack(spacing: 10) { Text(ContentText.display(source.name)).font(.headline); ProgressView() }.padding(.horizontal, Layout.gutter)
             } else {
                 HStack(spacing: 8) {
-                    Text(source.name).font(.headline)
+                    Text(ContentText.display(source.name)).font(.headline)
                     Text(failure ?? L10n.text("No results")).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
                 .padding(.horizontal, Layout.gutter)
@@ -688,7 +688,7 @@ struct MangaLibraryView: View {
                 case .history:
                     ForEach(store.history) { progress in
                         MangaComicLink(comic: progress.comic, caption: MangaProgressText.short(progress))
-                            .contextMenu { Button(L10n.text("Remove from History"), systemImage: "trash", role: .destructive) { store.forget(progress) } }
+                            .contextMenu { Button(L10n.text("Remove from History"), menuIcon: "trash", role: .destructive) { store.forget(progress) } }
                     }
                 case .bookmarks:
                     ForEach(MangaLibrary.bookmarkedComics(store.bookmarks)) { bookmark in
@@ -778,7 +778,7 @@ private struct MangaSourceSwitch: View {
     var body: some View {
         Menu {
             Picker(L10n.text("Comic Sources"), selection: Binding(get: { store.currentSource?.key ?? "" }, set: { store.selectedSource = $0 })) {
-                ForEach(store.sources) { Text($0.name).tag($0.key) }
+                ForEach(store.sources) { Text(ContentText.display($0.name)).tag($0.key) }
             }
             .pickerStyle(.inline)
         } label: {

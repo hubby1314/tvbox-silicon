@@ -85,6 +85,8 @@ struct AssistantPanel: View {
         .sheet(isPresented: $assistant.showsSettings, onDismiss: { assistant.prepare() }) {
             NavigationStack {
                 AssistantSettingsView()
+                    // Its Model row is a route link: without the routes in this stack, tapping it did nothing (#6498).
+                    .routeDestinations()
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { assistant.showsSettings = false } }
                     }
@@ -103,9 +105,9 @@ private struct AssistantMoreMenu<Icon: View>: View {
     @ViewBuilder let icon: () -> Icon
     var body: some View {
         Menu {
-            Button(role: .destructive) { assistant.clear() } label: { Label(L10n.text("Clear Conversation"), systemImage: "trash") }
+            Button(role: .destructive) { assistant.clear() } label: { Label(L10n.text("Clear Conversation"), menuIcon: "trash") }
                 .disabled(assistant.messages.isEmpty)
-            Button { assistant.showsSettings = true } label: { Label(L10n.text("Assistant Settings"), systemImage: "gearshape") }
+            Button { assistant.showsSettings = true } label: { Label(L10n.text("Assistant Settings"), menuIcon: "gearshape") }
         } label: {
             icon()
         }
@@ -713,7 +715,13 @@ private struct AssistantFailureBanner: View {
             #if os(tvOS)
             return nil
             #else
-            return (L10n.text("Open Usage Page"), "arrow.up.right", { openURL(Self.usage) })
+            // Only ChatGPT plan limits have a usage page we can link to. API-key providers (GLM, DeepSeek, …) can
+            // hit .usageLimit too (insufficient quota / 429) — sending those to chatgpt.com is wrong (#5836). For
+            // them, open Assistant Settings so the viewer can check the key and billing instead.
+            if case .chatGPT = AgentSettings.connection {
+                return (L10n.text("Open Usage Page"), "arrow.up.right", { openURL(Self.usage) })
+            }
+            return (L10n.text("Assistant Settings"), "gearshape", { assistant.showsSettings = true })
             #endif
         case .unsupported:
             return (L10n.text("Assistant Settings"), "gearshape", { assistant.showsSettings = true })

@@ -118,7 +118,15 @@ extension View {
 private struct MusicBarInset: ViewModifier {
     @Environment(Store.self) private var store
     func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom, spacing: 0) { if store.music.showsStrip(videoPlaying: store.playing != nil) { MusicMacBar() } }
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if store.music.showsStrip(videoPlaying: store.playing != nil) {
+                // 閱讀器隱藏控制列時，音樂列也淡出；保留安全區域的高度，頁面文字不會因此重新排版。
+                MusicMacBar()
+                    .opacity(store.readerChromeVisible ? 1 : 0)
+                    .allowsHitTesting(store.readerChromeVisible)
+                    .animation(.smooth(duration: 0.2), value: store.readerChromeVisible)
+            }
+        }
     }
 }
 
@@ -317,11 +325,13 @@ struct MusicMacMenu: View {
     @Binding var showsSongInfo: Bool
     @Binding var showsSkip: Bool
     @Binding var showsLyricsPicker: Bool
+    @State private var showsLyricsLook = false
+    @State private var showsSound = false
     var body: some View {
         let music = store.music
         Menu {
             if let track = music.track {
-                Button { showsSongInfo = true } label: { Label(L10n.text("Song Info"), systemImage: "info.circle") }
+                Button { showsSongInfo = true } label: { Label(L10n.text("Song Info"), menuIcon: "info.circle") }
                 FavoriteMenuButton(item: .music(track), name: track.title)
                 MusicPlaylistMenu(tracks: [track])
                 MusicArtistMenu(track: track)
@@ -330,10 +340,13 @@ struct MusicMacMenu: View {
                 Divider()
             }
             if music.sourceStream != nil {
-                Button { music.openInVideoPlayer() } label: { Label(L10n.text("Open in Video Player"), systemImage: "play.rectangle") }
+                Button { music.openInVideoPlayer() } label: { Label(L10n.text("Open in Video Player"), menuIcon: "play.rectangle") }
             } else {
-                Button { showsChannels = true } label: { Label(L10n.text("Channels"), systemImage: "antenna.radiowaves.left.and.right") }
+                Button { showsChannels = true } label: { Label(L10n.text("Channels"), menuIcon: "antenna.radiowaves.left.and.right") }
             }
+            // The quality playing, and another for this song or as the default (#4882); the equalizer and the rest (#1861).
+            if music.offersQuality { MusicQualityMenu() }
+            MusicSoundMenuButton { showsSound = true }
             // A book's intro and outro, for all its chapters (#1486); never a song's.
             if music.canSkip { SkipTimesMenuButton(session: music) { showsSkip = true } }
             if let track = music.track { MusicDownloadMenuItems(tracks: [track]) }
@@ -354,19 +367,22 @@ struct MusicMacMenu: View {
                 Menu {
                     MusicLyricsScriptPicker().pickerStyle(.inline)
                 } label: {
-                    Label(L10n.text("Chinese Script"), systemImage: "character")
+                    Label(L10n.text("Chinese Script"), menuIcon: "character")
                 }
             }
+            // The lyrics window over other apps (#5169), and the lyrics' look (#4604); both also in Music Settings.
+            MusicFloatingLyricsMenuItems()
+            Button { showsLyricsLook = true } label: { Label(L10n.text("Lyrics Settings…"), menuIcon: "paintpalette") }
             Divider()
             // Switches Now Playing's look in place; also in Music Settings.
             Picker(selection: $skin) {
-                ForEach(MusicPlayerSkin.offered) { Text($0.name).tag($0) }
+                MusicPlayerStyleChoices()
             } label: {
-                Label(L10n.text("Player Style"), systemImage: "paintpalette")
+                Label(L10n.text("Player Style"), menuIcon: "paintpalette")
             }
             .pickerStyle(.menu)
             SleepTimerMenu(item: music.sleepItem)
-            Button(role: .destructive) { music.stop() } label: { Label(L10n.text("Stop"), systemImage: "xmark") }
+            Button(role: .destructive) { music.stop() } label: { Label(L10n.text("Stop"), menuIcon: "xmark") }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 30, height: 30).contentShape(Circle())
@@ -375,8 +391,10 @@ struct MusicMacMenu: View {
         .fixedSize()
         .help(L10n.text("More"))
         .accessibilityLabel(L10n.text("More"))
+        .sheet(isPresented: $showsSound) { MusicSoundView().environment(store) }
         // The same menu is in the bar and in Now Playing: either way the page opens on the section's stack.
         .environment(\.openRoute, .underNowPlaying(store))
+        .sheet(isPresented: $showsLyricsLook) { MusicLyricsSettingsView() }
     }
 }
 
@@ -543,6 +561,7 @@ struct MusicMacNowPlaying: View {
                 Text(Self.byline(music.track)).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            MusicLikeCurrentButton(size: 13, frame: 30, off: .white) { Circle().fill(.white.opacity(0.14)) }
             menu.background(.white.opacity(0.14), in: Circle())
         }
     }

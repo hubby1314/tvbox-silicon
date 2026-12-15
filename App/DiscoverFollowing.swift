@@ -35,7 +35,8 @@ enum DiscoverFollowing {
     #if os(tvOS)
     @MainActor static func entry(_ entry: AirSchedule.Upcoming) -> DiscoverTVNativeShelf.Entry {
         DiscoverTVNativeShelf.Entry(key: String(entry.show.id), title: entry.show.name, detail: caption(entry), image: entry.show.poster,
-                                    highlight: entry.day?.date == today, ratingItem: entry.show.ratedItem)
+                                    highlight: entry.day?.date == today, ratingItem: entry.show.ratedItem,
+                                    faces: .work(entry.show.key))
     }
     #endif
 }
@@ -353,7 +354,7 @@ struct DiscoverAirCalendarCard: View {
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.white.opacity(0.12), lineWidth: 0.5) }
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(show.name).font(.system(size: 19, weight: .bold)).lineLimit(2)
+                    Text(ContentText.display(show.name)).font(.system(size: 19, weight: .bold)).lineLimit(2)
                     Spacer(minLength: 0)
                     if let network = schedule.networks.first {
                         Text(network).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.55)).lineLimit(1).fixedSize()
@@ -362,7 +363,7 @@ struct DiscoverAirCalendarCard: View {
                 Text(L10n.text("%@ · %@ Episodes", schedule.seasonTitle, String(schedule.total)))
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.72))
                 if !show.overview.isEmpty {
-                    Text(show.overview).font(.system(size: 12)).foregroundStyle(.white.opacity(0.5)).lineLimit(2)
+                    Text(ContentText.display(show.overview)).font(.system(size: 12)).foregroundStyle(.white.opacity(0.5)).lineLimit(2)
                 }
                 Spacer(minLength: 4)
                 CatalogRatings(item: show, size: 13)
@@ -467,7 +468,7 @@ struct DiscoverAirCalendarView: View {
                     PosterImage(url: show.poster, symbol: "tv").frame(width: 300, height: 450)
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(show.name).font(.system(size: 48, weight: .bold)).lineLimit(2)
+                        Text(ContentText.display(show.name)).font(.system(size: 48, weight: .bold)).lineLimit(2)
                         Text(L10n.text("%@ · %@ Episodes", schedule.seasonTitle, String(schedule.total))).font(.system(size: 28)).opacity(0.75)
                         if !schedule.networks.isEmpty {
                             Text(schedule.networks.prefix(3).joined(separator: " / ")).font(.system(size: 26, weight: .semibold)).opacity(0.6)
@@ -650,8 +651,9 @@ struct DiscoverFollowingTile: View {
         VStack(spacing: 5) {
             PosterImage(url: show.poster, symbol: "tv").frame(width: width, height: width * 1.5)
                 .coverOverlay(alignment: .topLeading) { badge.padding(12) }
+                .coverOverlay(alignment: .bottomLeading, animated: true) { AudienceCoverBadge(work: show.key, size: 34).padding(12) }
             VStack(spacing: 0) {
-                Text(show.name).font(.system(size: DiscoverLayout.caption))
+                Text(ContentText.display(show.name)).font(.system(size: DiscoverLayout.caption))
                 scores.font(.system(size: DiscoverLayout.secondary, weight: .medium))
                     .foregroundStyle(highlight ? Brand.accent : .white.opacity(0.5))
             }.lineLimit(1).cardCaption()
@@ -663,8 +665,9 @@ struct DiscoverFollowingTile: View {
                 .posterClip(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
                 .overlay(alignment: .topLeading) { badge.padding(6) }
+                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: show.key, size: 20).padding(6) }
             VStack(alignment: .leading, spacing: 1) {
-                Text(show.name).font(.system(size: DiscoverLayout.caption)).lineLimit(1)
+                Text(ContentText.display(show.name)).font(.system(size: DiscoverLayout.caption)).lineLimit(1)
                 scores.lineLimit(1)
                     .font(.system(size: DiscoverLayout.secondary, design: .rounded)).monospacedDigit()
                     .foregroundStyle(highlight ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.primary.opacity(0.56)))
@@ -700,8 +703,9 @@ struct DiscoverFavoriteTile: View {
         #if os(tvOS)
         VStack(spacing: 5) {
             PosterImage(url: title.poster).frame(width: width, height: width * 1.5)
+                .coverOverlay(alignment: .bottomLeading, animated: true) { AudienceCoverBadge(work: title.key, size: 34).padding(12) }
             VStack(spacing: 0) {
-                Text(title.name).font(.system(size: DiscoverLayout.caption))
+                Text(ContentText.display(title.name)).font(.system(size: DiscoverLayout.caption))
                 scores.font(.system(size: DiscoverLayout.secondary, weight: .medium))
                     .foregroundStyle(.white.opacity(0.5))
             }.lineLimit(1).cardCaption()
@@ -714,8 +718,9 @@ struct DiscoverFavoriteTile: View {
                 .overlay { PosterImage(url: title.poster) }
                 .posterClip(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
+                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: title.key, size: 20).padding(6) }
             VStack(alignment: .leading, spacing: 1) {
-                Text(title.name).font(.system(size: DiscoverLayout.caption)).lineLimit(1)
+                Text(ContentText.display(title.name)).font(.system(size: DiscoverLayout.caption)).lineLimit(1)
                 scores.lineLimit(1)
                     .font(.system(size: DiscoverLayout.secondary, design: .rounded)).monospacedDigit()
                     .foregroundStyle(.primary.opacity(0.56))
@@ -774,7 +779,7 @@ struct DiscoverFavoriteLink<Label: View>: View {
         #endif
         .contextMenu {
             Button(role: .destructive) { DiscoverFollowing.unfavorite(title.id, in: store) } label: {
-                SwiftUI.Label(L10n.text("Remove from Favorites"), systemImage: "star.slash")
+                SwiftUI.Label(L10n.text("Remove from Favorites"), menuIcon: "star.slash")
             }
         }
         .accessibilityIdentifier("discover.favorites.\(title.id)")
@@ -795,7 +800,7 @@ struct DiscoverFollowingLink<Label: View>: View {
         #endif
         .contextMenu {
             Button(role: .destructive) { DiscoverFollowing.unfollow(show.id, in: store) } label: {
-                SwiftUI.Label(L10n.text("Unfollow Show"), systemImage: "calendar.badge.minus")
+                SwiftUI.Label(L10n.text("Unfollow Show"), menuIcon: "calendar.badge.minus")
             }
         }
         .accessibilityIdentifier("discover.following.\(show.id)")
@@ -1040,7 +1045,7 @@ struct DiscoverFollowingView: View {
             ToolbarItem(placement: .automatic) {
                 Menu {
                     Toggle(isOn: $followAlerts) {
-                        Label(L10n.text("New Episode Alerts"), systemImage: "bell")
+                        Label(L10n.text("New Episode Alerts"), menuIcon: "bell")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -1117,9 +1122,10 @@ struct DiscoverFollowingCard: View {
                 .frame(width: 66, height: 99)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.white.opacity(0.1), lineWidth: 0.5) }
+                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: entry.show.key, size: 16).padding(4) }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(entry.show.name).font(.system(size: 16, weight: .bold)).lineLimit(1).truncationMode(.tail)
+                    Text(ContentText.display(entry.show.name)).font(.system(size: 16, weight: .bold)).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
                     if let network = schedule?.networks.first {
                         Text(network).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.white.opacity(0.5)).lineLimit(1).fixedSize()

@@ -7,6 +7,7 @@ instead: `handle(json)` answers one request for any of the app's Python sources 
 Spider `localProxy` (or FongMi's newer `proxy`) responses are served from a loopback HTTP server for playback.
 """
 import base64
+import contextlib
 import datetime
 import http.client
 import inspect
@@ -18,8 +19,10 @@ import re
 import sys
 import threading
 import traceback
+import weakref
 import builtins
 import importlib
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
@@ -44,6 +47,35 @@ from cancellation import RequestScope, RequestStopped
 from base.proxy_children import MANIFEST_LIMIT, bind_manifest, bind_values, manifest_kind
 
 urllib3.disable_warnings()
+
+# The embedded interpreter (iOS and tvOS): CPython gives every thread Python starts a 16 MB stack there, and
+# an app has only a few GB of address space, shared with the Java and Node runtimes. A request's deadline
+# timer, each HTTP call, each source's media proxy and every worker of a spider's thread pool is such a
+# thread, so checking or searching many Python sources ran out of address space: "can't start new thread",
+# and then the app quit (#5611). 1 MB is a thread's stack on Android, which these spiders are written for;
+# recursion that deep still ends in RecursionError. Requests themselves run on the app's own 8 MB threads.
+if sys.platform in ('ios', 'tvos'):
+    try:
+        threading.stack_size(1024 * 1024)
+    except (ValueError, RuntimeError):
+        pass
+
+# A spider's thread pools belong to its source. Many scripts keep one for good (`self.pool = ThreadPoolExecutor(16)`)
+# and never shut it down, so its idle workers outlived the source: the embedded interpreter closes the least
+# recently used sources, and after 40 such sources 640 workers were still parked (#5611). Each pool made while a
+# source's code runs is noted here and shut down when that source closes.
+_owner = threading.local()
+_executor_init = ThreadPoolExecutor.__init__
+
+
+def _owned_executor_init(executor, *args, **kwargs):
+    _executor_init(executor, *args, **kwargs)
+    session = getattr(_owner, 'session', None)
+    if session is not None:
+        session.executors.add(executor)
+
+
+ThreadPoolExecutor.__init__ = _owned_executor_init
 
 
 def log(*values):
@@ -198,8 +230,44 @@ def relayed(session, prepared, options, scope):
     return response
 
 
+def take_drives(given):
+    """A call's `drives` (strings by `self.env` key) without the viewer's cookies, and those cookies: Source Variables ›
+    Cookies (Sources/TVCore/SourceCookies.swift) come under '@cookies' as a JSON list of [domain, name, value], a site
+    before its subdomains. Mirrored in ScriptHost/host.mjs and ScriptAssets/tvbox/prelude.js."""
+    drives = {str(key): value for key, value in given.items() if isinstance(value, str)} if isinstance(given, dict) else {}
+    packed = drives.pop('@cookies', '')
+    try:
+        cookies = [tuple(str(part) for part in item) for item in json.loads(packed)
+                   if isinstance(item, list) and len(item) == 3] if packed else []
+    except ValueError:
+        cookies = []
+    return drives, cookies
+
+
+def with_site_cookies(prepared):
+    """The viewer's cookies for the request's site or a parent site, in place of a cookie of the same name the request
+    names itself (a spider's `cookies=`, its session's jar, its own header). They are the running source's: the thread's
+    owner, or the one source a Mac process serves."""
+    owner = getattr(_owner, 'session', None)
+    cookies = getattr(owner.runtime if owner else base._runtime, 'site_cookies', None)
+    if not cookies:
+        return
+    host = (urlsplit(prepared.url).hostname or '').lower()
+    mine = {}
+    for domain, name, value in cookies:
+        if host and (host == domain or host.endswith('.' + domain)):
+            mine[name] = value
+    if not mine:
+        return
+    own = [part.strip() for part in (prepared.headers.get('Cookie') or '').split(';')
+           if part.strip() and part.split('=', 1)[0].strip() not in mine]
+    prepared.headers['Cookie'] = '; '.join(own + [f'{name}={value}' for name, value in mine.items()])
+
+
 def send(session, prepared, **options):
-    """Record the last upstream failure, bound waits, use the system proxy, and get past Cloudflare's check."""
+    """Record the last upstream failure, bound waits, use the system proxy, add the viewer's cookies, and get past
+    Cloudflare's check."""
+    with_site_cookies(prepared)
     parts = urlsplit(prepared.url)
     host = parts.netloc
     if system_proxy:
@@ -242,6 +310,13 @@ requests.Session.send = send
 
 
 def envelope(error):
+    """The app's answer for a failed call, with what the source asked of `self.env` before it failed (`Session.call`)."""
+    response = _failure(error)
+    response.update(getattr(error, 'tvbox_drive_report', None) or {})
+    return response
+
+
+def _failure(error):
     if isinstance(error, RequestStopped):
         return {'error': str(error), 'errorCode': error.code}
     log(''.join(traceback.format_exception(error)))
@@ -252,10 +327,45 @@ def envelope(error):
     return {'error': f'{type(error).__name__}: {error}', 'errorCode': 'script_error'}
 
 
-def load_source(name, path, session, dependency=None):
-    loader = SourceFileLoader(name, path)
+class OpenedSourceLoader(SourceFileLoader):
+    """Runs a private script's opened source (Docs/PRIVATE_SCRIPTS.md), which is never kept as a file: no bytecode
+    is cached for it, and tracebacks show no lines of it."""
+
+    def __init__(self, name, path, text):
+        super().__init__(name, path)
+        self.text = text.encode('utf-8')
+
+    def get_data(self, path):
+        return self.text if path == self.path else super().get_data(path)
+
+    def path_stats(self, path):
+        raise OSError('no file')
+
+    def set_data(self, *args, **kwargs):
+        pass
+
+    def get_source(self, name):
+        return None
+
+
+def refuse_private_script(path, text=None):
+    """A clear failure for a private script that reached the host unopened (the CLI, or a build without its key)."""
+    if text is None:
+        try:
+            with open(path, 'rb') as file:
+                text = file.read(96).decode('utf-8', 'replace')
+        except OSError:
+            return
+    if re.match(r'\ufeff?\s*YXS1\.', text[:96]):
+        raise RuntimeError('This is a Yingxia private script: only the Yingxia app opens it. Run the original .py file instead.')
+
+
+def load_source(name, path, session, dependency=None, text=None, importer=None):
+    if dependency is None:
+        refuse_private_script(path, text)
+    loader = SourceFileLoader(name, path) if text is None else OpenedSourceLoader(name, path, text)
     module = module_from_spec(spec_from_loader(name, loader))
-    module.__dict__['__builtins__'] = dict(vars(builtins), __import__=session.import_dependency)
+    module.__dict__['__builtins__'] = dict(vars(builtins), __import__=importer or session.import_dependency)
     with session.module_lock:
         if session.modules_closed:
             raise RuntimeError('Source modules are closed')
@@ -497,10 +607,12 @@ class Session:
         self.runtime.cache_file = os.path.join(self.profile, 'cache.json')
         self.runtime.load_module = self.load_dependency
         self.runtime.site_key = str(request.get('key') or '')
-        # The app's Cloud-drive JSON file (Settings -> Cloud Drive Accounts), which spiders read
-        # through `self.cloudDrive`. Absent on the CLI's requests and on hosts that don't pass it.
-        cloud_accounts = request.get('cloudAccounts')
-        self.runtime.cloud_drive_path = cloud_accounts if isinstance(cloud_accounts, str) and cloud_accounts else None
+        # Drive sign-ins come with each call (`drives`), only those the source's subscription may read: `call`. The
+        # session's first ones are here too, for a spider that reads `self.cloudDrive` in init(); what init() read
+        # without a value is reported with the first answer.
+        self.runtime.drives, self.runtime.site_cookies = take_drives(request.get('drives'))
+        self.runtime.drive_requests = set()
+        self.runtime.drive_updates = {}
         self.modules = {}  # this source's loadModule/getDependence modules
         self.declared_dependencies = set()
         self.module_name = 'tvbox_spider_' + uuid4().hex  # independent even for two versions of one API
@@ -508,6 +620,7 @@ class Session:
         self.module_lock = threading.Lock()  # guards registration/cleanup, never source execution or HTTP
         self.pending_modules = {}  # name -> event: same-name callers wait only until an object is published
         self.modules_closed = False
+        self.executors = weakref.WeakSet()  # thread pools this source's code made; see _owned_executor_init
         # Only source code receives this view. Third-party libraries keep the real importlib,
         # and imports of its ordinary submodules keep their normal module identity.
         self.source_importlib = ModuleType('importlib')
@@ -517,16 +630,38 @@ class Session:
         if process_wide:
             base._runtime = self.runtime  # also for spiders the host never sees created
         self.server = None
-        self.runtime.proxy_url = self.start_proxy()
+        self.music = request.get('kind') == 'musicdl'
+        if not self.music:
+            self.runtime.proxy_url = self.start_proxy()
         try:
-            self.spider = self.initialize()
+            with self.owning():
+                self.spider = self.initialize()
         except BaseException:
             try:
-                self.server.shutdown()
-                self.server.server_close()
+                if self.server:
+                    self.server.shutdown()
+                    self.server.server_close()
             finally:
+                self.close_executors()
                 self.close_modules()
             raise
+
+    @contextlib.contextmanager
+    def owning(self):
+        """While this source's code runs on this thread, the thread pools it makes are this source's."""
+        previous = getattr(_owner, 'session', None)
+        _owner.session = self
+        try:
+            yield
+        finally:
+            _owner.session = previous
+
+    def close_executors(self):
+        for executor in list(self.executors):
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as error:
+                log('PY_POOL_SHUTDOWN_FAILED', error)
 
     def load_dependency(self, name):
         """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile. Each source loads its own:
@@ -602,7 +737,19 @@ class Session:
 
     def initialize(self):
         request = self.request
-        module = load_source(self.module_name, request['script'], self)
+        text = request.get('source')
+        if text is None and request.get('scriptEphemeral'):
+            # A private script's opened source on the Mac: read once, then gone from the disk (Docs/PRIVATE_SCRIPTS.md).
+            with open(request['script'], encoding='utf-8') as file:
+                text = request['source'] = file.read()
+            with contextlib.suppress(OSError):
+                os.remove(request['script'])
+        if self.music:
+            from base.music import MusicSource, MusicImports
+            imports = MusicImports(self, load_source)
+            module = load_source(self.module_name, request['script'], self, text=text, importer=imports)
+            return MusicSource(module, self.profile)
+        module = load_source(self.module_name, request['script'], self, text=text)
         if not hasattr(module, 'Spider'):
             raise RuntimeError('The script defines no Spider class')
         spider_class = module.Spider
@@ -680,9 +827,49 @@ class Session:
                 body = buffered(body, MANIFEST_LIMIT)
         return status, mime, headers, body
 
-    def call(self, params):
+    def call(self, params, drives=None):
+        """Answers one TVBox call. `drives`: the sign-ins the source's subscription may read through `self.env`, by
+        key. The answer reports the keys read without a value (`driveRequests`) and written (`driveUpdates`); a failed
+        call's error carries them to `envelope`."""
+        runtime = self.runtime
+        runtime.drives, runtime.site_cookies = take_drives(drives)
+        try:
+            with self.owning():
+                response = self.respond(params)
+        except BaseException as error:
+            report = self.drive_report()
+            if report:
+                try:
+                    error.tvbox_drive_report = report
+                except Exception:
+                    pass
+            raise
+        response.update(self.drive_report())
+        return response
+
+    def drive_report(self):
+        """What the spider asked of `self.env` since the last answer (init() included), then forgotten."""
+        runtime, report = self.runtime, {}
+        if runtime.drive_requests:
+            report['driveRequests'] = sorted(runtime.drive_requests)
+        if runtime.drive_updates:
+            report['driveUpdates'] = dict(runtime.drive_updates)
+        runtime.drive_requests = set()
+        runtime.drive_updates = {}
+        return report
+
+    def respond(self, params):
         spider = self.spider
         record_failure(None)
+        if self.music:
+            from base.music_client import SearchFailure
+            try:
+                result = spider.call(params['function'], json.loads(params['argument']))
+            except SearchFailure:
+                if failure := recorded_failure():
+                    raise failure from None
+                raise
+            return {'result': json.dumps(result, ensure_ascii=False, allow_nan=False)}
         if 'play' in params:
             result = spider.playerContent(params.get('flag') or '', params['play'], [])
         elif 'ids' in params:
@@ -725,6 +912,7 @@ class Session:
                     self.server.shutdown()
                     self.server.server_close()
             finally:
+                self.close_executors()
                 self.close_modules()
 
 
@@ -744,7 +932,7 @@ MAX_SESSIONS = 8
 
 def handle(text):
     """One request from the app (iOS and tvOS): `session` names the source's spider, opened on first use
-    from `script`, `cache`, `profile`, `api`, `key`, `ext` and `cloudAccounts`, and `params` is the TVBox call. Answers like
+    from `script`, `cache`, `profile`, `api`, `key` and `ext`, `params` is the TVBox call and `drives` the sign-ins it may read. Answers like
     `responses/<id>.json`. Requests for different sources run side by side."""
     global _shared, _uses
     _shared = False
@@ -753,6 +941,8 @@ def handle(text):
         if request.get('command') == 'cancel':
             cancellation.cancel(str(request.get('request') or ''))
             return '{}'
+        if request.get('command') == 'restart':
+            return json.dumps({'result': restart(str(request.get('profile') or ''))})
         if request.get('command'):
             return '{}'
         use_system_proxy(request.get('proxy'))
@@ -779,7 +969,7 @@ def handle(text):
                     scope.check()
                     if slot.session is None:
                         slot.session = Session(request)
-                    response = slot.session.call(request.get('params') or {})
+                    response = slot.session.call(request.get('params') or {}, request.get('drives'))
                 finally:
                     # HTTP cancellation wakes the read, but capacity belongs to actual work until it leaves.
                     scope.drain(stopping=sys.exc_info()[0] is not None)
@@ -794,6 +984,32 @@ def handle(text):
     except (Exception, SystemExit, RequestStopped) as error:
         response = envelope(error)
     return json.dumps(response, ensure_ascii=False)
+
+
+def restart(profile):
+    """Closes the spider of the source with this profile (its sessions are `<profile>-<script digest>`) when no request
+    uses it, so the source's next request opens it afresh: its script runs again from the top, and with it a local server
+    the script keeps by itself. The app asks after a play link on such a server was refused: iOS and tvOS take a suspended
+    app's listening sockets, and the script's server then stays dead while the spider goes on answering with its address
+    (issue #5538). True when a spider was closed."""
+    closing = []
+    with _slots_lock:
+        for key, slot in list(_slots.items()):
+            if not profile or not key.startswith(profile + '-') or slot.users or not slot.lock.acquire(blocking=False):
+                continue
+            try:
+                del _slots[key]
+                if slot.session:
+                    closing.append(slot.session)
+                    slot.session = None
+            finally:
+                slot.lock.release()
+    for session in closing:
+        try:
+            session.close()
+        except Exception as error:
+            log('PY_RESTART_CLOSE_FAILED', error)
+    return bool(closing)
 
 
 def _retire(keep):
@@ -834,7 +1050,7 @@ def main(arguments):
                 if not re.fullmatch(r'[A-Za-z0-9-]{1,80}', str(command.get('id'))):
                     raise ValueError('Invalid request identifier')
                 try:
-                    response = session.call(command.get('params') or {})
+                    response = session.call(command.get('params') or {}, command.get('drives'))
                 except Exception as error:
                     response = envelope(error)
                 write_json(os.path.join(cache, 'responses', command['id'] + '.json'), response)

@@ -165,6 +165,12 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
     /// titles are searched for across sources; its lists and settings open, as TVBox runs `Spider.action` before
     /// anything else (a drive source's 网盘配置 had searched for its own name).
     public var namesTitle: Bool { action == nil && !isFolder }
+    /// The title, remarks, synopsis and tags as shown, in the app's script (`ContentText`); the stored
+    /// fields stay as the source wrote them.
+    public var displayName: String { ContentText.display(name) }
+    public var displayRemarks: String { ContentText.display(remarks) }
+    public var displaySynopsis: String { ContentText.display(synopsis) }
+    public var displayCategory: String? { category.map { ContentText.display($0) } }
     /// The tag → category-id pairs of `vod_tag_ids` ("羞耻:12,OL:35"), half-width or full-width separators; nil
     /// when the source gave none. A site's tags are category ids (tid), not searchable words (#3645).
     static func tagIDs(_ text: String) -> [String: String]? {
@@ -182,6 +188,16 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
         return Video(id: id, name: name, poster: poster, posterHeaders: headers ?? [:], year: year,
                      remarks: remarks, synopsis: synopsis, episodes: episodes, category: category, action: action,
                      credits: credits, doubanID: doubanID, tagIDs: tagIDs)
+    }
+    /// This video under the ID its page was opened with. A plugin that lists a title as folders (a drive aggregator's
+    /// movie, its drives, its shares) answers a share's details with the movie's own `vod_id`, and asking for that ID
+    /// again gives the folders, with no episodes. History, resume and favorites keep the ID that asks for these
+    /// details again (#6032). The episodes keep theirs, which the source's playback request carries.
+    public func opened(as openedID: String) -> Video {
+        guard openedID != id, !openedID.isEmpty else { return self }
+        return Video(id: openedID, name: name, poster: poster, posterHeaders: posterHeaders, year: year, remarks: remarks,
+                     synopsis: synopsis, episodes: episodes, category: category, action: action, credits: credits,
+                     doubanID: doubanID, tagIDs: tagIDs)
     }
     public init?(json: [String: JSONValue], origin: URL) {
         guard let id = json["vod_id"]?.string, !id.isEmpty else { return nil }
@@ -241,6 +257,47 @@ enum HTMLText {
             .replacingOccurrences(of: "[ \\t\u{00A0}\u{3000}]+", with: " ", options: .regularExpression)
             .replacingOccurrences(of: " *\n\\s*", with: "\n", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// An article body as paragraphs (#6035): block elements end a paragraph, `<br>` ends a line, list items
+    /// keep a bullet, and scripts and styles go. Tags are stripped before entities are decoded, so escaped
+    /// markup in the text (`&lt;div&gt;` in a code sample) stays text; a body escaped whole, with no real
+    /// tags at all, is decoded first so its paragraphs still split.
+    static func paragraphs(_ html: String) -> [String] {
+        var text = html
+        // Only a body escaped whole (escaped closing block tags, no real ones) is decoded first;
+        // a lone escaped tag in otherwise plain text is a code sample and stays text.
+        if !text.contains("<"),
+           ["&lt;/p&gt;", "&lt;/div&gt;", "&lt;/li&gt;", "&lt;br"].contains(where: { text.contains($0) }) {
+            for _ in 0..<3 {
+                let decoded = decodeEntities(text)
+                if decoded == text { break }
+                text = decoded
+            }
+        }
+        text = text
+            .replacingOccurrences(of: "<(script|style)[^>]*>[\\s\\S]*?</\\1>", with: "",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<li[^>]*>", with: "\n\n• ",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "</(p|div|li|h[1-6]|blockquote|tr|section|article|header|footer|figure|figcaption|ul|ol|table)>",
+                                  with: "\n\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<br\\s*/?>", with: "\n",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        for _ in 0..<3 {
+            let decoded = decodeEntities(text)
+            if decoded == text { break }
+            text = decoded
+        }
+        return text.components(separatedBy: "\n\n").compactMap { block in
+            let lines = block.split(separator: "\n").map {
+                $0.replacingOccurrences(of: "[ \\t\u{00A0}\u{3000}]+", with: " ",
+                                        options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+            }.filter { !$0.isEmpty }
+            return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        }
     }
 
     /// A synopsis (`vod_content`): `plain`, minus the lines that hold nothing but a 线路 label ("线路1", "播放线路")
@@ -361,6 +418,8 @@ public struct CatalogClient: Sendable {
     /// Every answer, or failure, feeds the source's `SourceHealth` — except a line that won't play.
     private func request(_ params: [String: String], fresh: Bool = false) async throws -> [String: JSONValue] {
         let started = ContinuousClock.now
+        // Its proxy addresses (`getProxy()`) go to this source from now on, the posters of this very answer among them.
+        if answersOwnProxy { SpiderProxy.note(self) }
         do {
             let json = try await perform(params, fresh: fresh)
             await SourceHealth.shared.record(site, origin: origin, seconds: started.duration(to: .now).seconds, error: nil)
@@ -379,10 +438,17 @@ public struct CatalogClient: Sendable {
             throw error
         }
     }
+    /// A JavaScript source run as a script (not a CatPawOpen bundle, which serves its own proxy), whose `getProxy()`
+    /// addresses its own `proxy(params)` answers (SpiderProxy).
+    var answersOwnProxy: Bool {
+        site.runtime == .javascript && site.raw["catPawOpen"] == nil && !site.isCloudFiles && !site.isTelegram
+    }
     /// The source's JAR spider's answer to a query on Android TVBox's local proxy (`do=live&…`), which a
     /// subscription's live playlists can point at (`LoopbackPlaylist`). FongMi hands these to the archive's
     /// `Proxy.proxy`, and to the spider's own `proxy` for `do=jar`; the plugin runtime does the same.
     func spiderProxy(_ query: String) async throws -> LoopbackPlaylist.Answer {
+        // A JavaScript source's own proxy (`getProxy()`, SpiderProxy) is its script's `proxy(params)`.
+        if answersOwnProxy { return try LoopbackPlaylist.Answer(try await performCall(["proxy": query])) }
         guard site.runtime == .jar, EmbeddedJarHost.available, let archive = try site.pluginURL(origin: origin, fallback: jarURL) else {
             throw LoopbackPlaylist.needsPlugin
         }
@@ -400,7 +466,53 @@ public struct CatalogClient: Sendable {
         try await EmbeddedJarHost.shared.warm(site: site, jarURL: plugin, http: http, configurationOrigin: origin)
     }
 
+    /// A Python or JavaScript source reads drive sign-ins through `ENV`, and gets only those its subscription was
+    /// allowed (`DriveAccess`). When it read one the viewer hasn't answered for, the viewer is asked; once allowed,
+    /// the call runs again with the sign-in, once.
     private func perform(_ params: [String: String], fresh: Bool = false) async throws -> [String: JSONValue] {
+        guard DriveAccess.applies(to: site) else { return try await performCall(params, fresh: fresh) }
+        let access = DriveAccess.shared
+        let call = await access.begin(config: origin)
+        let outcome: Result<[String: JSONValue], Error>
+        do { outcome = .success(try await DriveAccess.$call.withValue(call) { try await performCall(params, fresh: fresh) }) }
+        catch { outcome = .failure(error) }
+        if case .failure(let error) = outcome, error is CancellationError || Task.isCancelled {
+            _ = await access.finish(call, source: site.name, asking: false)
+            throw error
+        }
+        guard await access.finish(call, source: site.name) else { return try outcome.get() }
+        try Task.checkCancellation()
+        Diagnostics.shared.record(.info, "drive.env", "source=\(site.key) allowed a drive sign-in; calling again")
+        // A spider may have looked for the sign-in in init() and kept the empty answer: start it afresh, as it would
+        // have started had the sign-in been allowed already.
+        await restartForDrives()
+        let again = await access.begin(config: origin)
+        do {
+            let json = try await DriveAccess.$call.withValue(again) { try await performCall(params, fresh: true) }
+            _ = await access.finish(again, source: site.name, asking: false)
+            return json
+        } catch {
+            _ = await access.finish(again, source: site.name, asking: false)
+            throw error
+        }
+    }
+
+    /// Closes this Python or JavaScript source's running spider, so that the next call starts it afresh. CatPaw bundles
+    /// read `ENV` as they answer and keep running.
+    private func restartForDrives() async {
+        guard site.raw["catPawOpen"] == nil, let script = try? site.scriptURL(origin: origin) else { return }
+        if site.runsInProcess { await ScriptRuntime.shared.forget(scriptURL: script); return }
+        #if os(macOS)
+        await LocalJarHost.shared.close(sourceKey: site.key)
+        #else
+        if site.runtime == .javascript { await ScriptRuntime.shared.forget(scriptURL: script) }
+        #if os(iOS) || os(tvOS)
+        if site.runtime == .python { _ = await EmbeddedPythonHost.shared.restart(site: site, scriptURL: script, origin: origin) }
+        #endif
+        #endif
+    }
+
+    private func performCall(_ params: [String: String], fresh: Bool = false) async throws -> [String: JSONValue] {
         if site.isCloudFiles { return try await CloudFilesSource.request(site, params: params) }
         if site.isTelegram { return try await TelegramSource.request(site, params: params, http: http) }
         // Yingxia's own sources run in-process on every platform, the Mac's included.
@@ -606,6 +718,18 @@ public struct CatalogClient: Sendable {
     public func pluginWindow(_ event: PluginEvent) async throws -> PluginScreen {
         PluginScreen(json: try await perform(["spiderUI": event.json]))
     }
+    /// Closes the source's plugin so that its next request starts it afresh, for a plugin whose own local playback
+    /// server no longer listens after the app was suspended (`PlaybackFailure.loopbackPortRefuses`). Python sources on
+    /// iOS and tvOS; false when nothing was restarted.
+    public func restartPlugin() async -> Bool {
+        #if os(iOS) || os(tvOS)
+        guard site.type == 3, site.runtime == .python, !site.runsInProcess, let script = try? site.scriptURL(origin: origin) else { return false }
+        return await EmbeddedPythonHost.shared.restart(site: site, scriptURL: script, origin: origin)
+        #else
+        return false
+        #endif
+    }
+
     public func playback(_ episode: Episode) async throws -> Channel {
         let plan = try await preparePlayback(episode)
         // Keep the quality picked for this source across episodes: the next episode re-prepares its own choices,

@@ -8,7 +8,7 @@ import TVCore
 struct MusicNowPlayingLyrics: View {
     @Environment(Store.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(MusicLyricsStyle.fontSizeKey) private var fontScale = MusicLyricsStyle.standardScale
+    private var fontScale: CGFloat { MusicLyricsLook.shared.scale }
     @State private var scrolled: Int?
     var showsTranslation = true
     #if os(macOS)
@@ -25,20 +25,19 @@ struct MusicNowPlayingLyrics: View {
     var body: some View {
         let music = store.music
         if let lyrics = music.lyrics {
+            let activeIndices = music.currentLyricIndices
+            let primaryAgent = MusicLyricAlignment.primaryAgent(in: lyrics)
             ScrollView(showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: spacing) {
+                LazyVStack(alignment: .leading, spacing: spacing * MusicLyricsLook.shared.lineSpacing) {
                     ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { index, line in
-                        let faded = lyrics.synced && index != music.currentLyric
+                        let faded = lyrics.synced && !activeIndices.contains(index)
                         let wordTimed = lyrics.synced && line.words?.isEmpty == false
-                        VStack(alignment: .leading, spacing: 4) {
-                            MusicLyricText(line: line, fontSize: size, active: !faded, synced: lyrics.synced, color: .white, music: music)
-                            if showsTranslation, let translation = line.translation {
-                                Text(translation).font(.system(size: translationSize, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(faded ? 0.32 : 1))
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .scaleEffect(wordTimed && faded && !reduceMotion ? 0.97 : 1, anchor: .leading)
+                        let alignment = MusicLyricAlignment.shown(for: line, primaryAgent: primaryAgent)
+                        MusicLyricRow(line: line, fontSize: size, auxiliarySize: translationSize, active: !faded,
+                                      synced: lyrics.synced, color: .white, music: music,
+                                      alignment: alignment, showsTranslation: showsTranslation,
+                                      translationOpacity: (1, 0.32), followsPlayer: true)
+                        .scaleEffect(wordTimed && faded && !reduceMotion ? 0.97 : 1, anchor: alignment.anchor)
                         .animation(reduceMotion ? nil : (wordTimed ? .spring(response: 0.55, dampingFraction: 0.86) : .easeOut(duration: 0.3)), value: faded)
                         .contentShape(.rect)
                         .onTapGesture { if lyrics.synced { music.seek(toLyric: line) } }
@@ -70,7 +69,9 @@ struct MusicNowPlayingLyrics: View {
     }
 }
 
-/// The songs after this one in what is playing; tapping one plays it.
+/// The songs after this one in what is playing; tapping one plays it. A listening source's queue is a book's
+/// chapters, so its panel shows the chapters already heard too — they could only be scrolled down to, never
+/// back up to (#5448). Songs keep the "what plays next" list.
 struct MusicUpNext: View {
     @Environment(Store.self) private var store
 
@@ -78,13 +79,14 @@ struct MusicUpNext: View {
         let music = store.music
         let queue = music.queue
         let upcoming = queue.map { queue in Array(queue.tracks.enumerated()).filter { $0.offset > queue.index } } ?? []
+        let rows = music.offersSpeed ? (queue.map { Array($0.tracks.enumerated()) } ?? []) : upcoming
         VStack(alignment: .leading, spacing: 0) {
             header(music, upcoming: upcoming.count)
-            if upcoming.isEmpty {
+            if rows.isEmpty {
                 EmptyResults(symbol: "list.bullet", title: L10n.text("Nothing Up Next"),
                              message: L10n.text("Play a song from search results, an album or a playlist, and the songs after it play next."), fills: true)
             } else {
-                list(upcoming, music: music)
+                list(rows, music: music)
             }
         }
     }
@@ -119,37 +121,56 @@ private func mode(_ symbol: String, label: String, on: Bool, action: @escaping (
     .accessibilityAddTraits(on ? .isSelected : [])
 }
 
-private func list(_ upcoming: [(offset: Int, element: MusicTrack)], music: MusicPlaybackSession) -> some View {
+private func list(_ rows: [(offset: Int, element: MusicTrack)], music: MusicPlaybackSession) -> some View {
+        ScrollViewReader { proxy in
         ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(upcoming, id: \.offset) { index, track in
+                ForEach(rows, id: \.offset) { index, track in
+                    let current = index == music.queue?.index
+                    let heard = index < (music.queue?.index ?? 0)
                     Button { music.jump(to: index) } label: {
                         HStack(spacing: 12) {
                             MusicArtwork(url: track.artwork, size: 44)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(track.title).font(.body.weight(.medium)).lineLimit(1)
-                                Text(track.artistLine).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                Text(track.displayTitle).font(.body.weight(.medium)).lineLimit(1)
+                                Text(track.displayArtistLine).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            if current {
+                                Image(systemName: "speaker.wave.2.fill").font(.subheadline).foregroundStyle(.secondary)
+                            }
                             if let duration = track.duration {
                                 Text(MusicTime.text(duration)).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
                         .padding(.vertical, 6)
                         .contentShape(.rect)
+                        .opacity(heard ? 0.55 : 1)
                     }
                     .buttonStyle(.plain)
-                    // Long-press (right-click on the Mac) takes a song that plays later back out of the queue (#3329).
+                    .id(index)
+                    // Long-press (right-click on the Mac) takes a song that plays later back out of the queue (#3329);
+                    // a chapter already heard, or playing, is not the queue's to drop.
                     .contextMenu {
-                        Button(role: .destructive) {
-                            music.removeFromUpNext(at: index)
-                        } label: {
-                            Label(L10n.text("Remove"), systemImage: "trash")
+                        if index > (music.queue?.index ?? -1) {
+                            Button(role: .destructive) {
+                                music.removeFromUpNext(at: index)
+                            } label: {
+                                Label(L10n.text("Remove"), menuIcon: "trash")
+                            }
                         }
                     }
                 }
             }
             .padding(.bottom, 12)
+        }
+        // Open on the chapter playing, the heard ones above it: set as the panel appeared, the scroll was
+        // dropped before the rows were laid out, as with the lyrics.
+        .task {
+            guard music.offersSpeed, let index = music.queue?.index, index > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(60))
+            proxy.scrollTo(index, anchor: .center)
+        }
         }
     }
 }
